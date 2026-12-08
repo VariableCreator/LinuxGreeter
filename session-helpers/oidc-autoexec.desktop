@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=HM session helpers
+Comment=Runs the login scripts in /etc/autoexec.d (credentials via oidc-cred)
+Exec=/usr/local/bin/oidc-autoexec
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

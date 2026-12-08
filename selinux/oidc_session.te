@@ -1,0 +1,82 @@
+module oidc_session 1.0;
+
+require {
+    type xdm_t;
+    type etc_t;
+    type passwd_file_t;
+    type shadow_t;
+    type home_root_t;
+    type user_home_dir_t;
+    type user_home_t;
+    type cache_home_t;
+    type etc_runtime_t;
+    type mail_spool_t;
+    type var_run_t;
+    class dir { add_name remove_name rename write read getattr search open create setattr };
+    class file { create open read write rename unlink getattr setattr append lock ioctl map link };
+    class lnk_file { create unlink read };
+    class passwd { passwd chfn chsh crontab rootok };
+}
+
+# --- HM login (oidc-login) on Fedora/RHEL: the SDDM greeter (user sddm,
+#     SELinux domain xdm_t) creates temporary session accounts via useradd,
+#     sets their password via chpasswd, and deletes them again via userdel.
+#     sudo grants UID 0, but preserves the xdm_t domain, which is why
+#     shadow-utils fail without this module (e.g. "useradd: cannot lock /etc/passwd").
+#
+#     Only account management is permitted (databases, /etc lock/temp files,
+#     /etc/skel, home directories, mail spool, "passwd" permission).
+#     The accounts created this way are temporary (PAM logout hook + Xsetup
+#     boot cleanup) and are only listed in /etc/oidc-login/session-accounts. ---
+
+# /etc temporary files from useradd (passwd.XXXX, group.XXXX ... labeled as etc_t)
+allow xdm_t etc_t:dir { add_name remove_name rename write read getattr search open };
+allow xdm_t etc_t:file { create open read write rename unlink getattr setattr append lock ioctl map link };
+
+# Account databases (passwd/group/shadow/gshadow + lock files)
+allow xdm_t passwd_file_t:dir { add_name remove_name rename write read getattr search open };
+allow xdm_t passwd_file_t:file { create open read write rename unlink getattr setattr append lock ioctl map link };
+allow xdm_t shadow_t:dir { add_name remove_name rename write read getattr search open };
+allow xdm_t shadow_t:file { create open read write rename unlink getattr setattr append lock ioctl map link };
+
+# Read /etc/skel (useradd -m copies the skeleton directory)
+allow xdm_t etc_runtime_t:file { read open getattr ioctl map };
+allow xdm_t etc_runtime_t:dir { read getattr search open };
+allow xdm_t etc_runtime_t:lnk_file { read };
+
+# Create/delete home directory (useradd -m, userdel -r)
+allow xdm_t home_root_t:dir { add_name create write getattr search open };
+allow xdm_t user_home_dir_t:dir { create add_name remove_name rename write read getattr search open };
+allow xdm_t user_home_dir_t:file { create open read write rename unlink getattr setattr lock ioctl map };
+allow xdm_t user_home_t:dir { create add_name remove_name rename write read getattr search open };
+allow xdm_t user_home_t:file { create open read write rename unlink getattr setattr lock ioctl map };
+allow xdm_t user_home_t:lnk_file { create unlink read };
+
+# On Fedora/RHEL, ~/.cache has its own type cache_home_t. The login script
+# dispatcher stores its log files there (~/.cache/oidc-login/logs/, 0600,
+# see session-helpers/oidc-autoexec). Without these rules, mkdir fails
+# silently and a login script cannot log its result (no login failure, just
+# an additional 2FA prompt on the desktop). Access is limited to cache data
+# of the respective home directory and nothing beyond.
+allow xdm_t cache_home_t:dir { add_name remove_name write read getattr search open create setattr };
+allow xdm_t cache_home_t:file { create open read write getattr setattr lock ioctl map unlink };
+
+# /run/oidc-login (tmpfs): the greeter stores the LRZ network drive credential
+# grant here (/run/oidc-login/grants/<account>/cloud-storage, 0600, root:root,
+# see session-helpers/oidc-cred). /run has type var_run_t. The grant is
+# intentionally NOT readable by the user account: it is only read by the root
+# worker /usr/local/libexec/oidc-cred, which the login scripts invoke via
+# `sudo -n` (a sudoers rule for the oidc-session group). Consequently, the user
+# domain no longer needs read permission on var_run_t - not even with confined
+# user domains; a dedicated domain for the worker would only need `read` on
+# var_run_t:file here.
+allow xdm_t var_run_t:dir { add_name remove_name rename write read getattr search open create setattr };
+allow xdm_t var_run_t:file { create open read write rename unlink getattr setattr lock ioctl map };
+
+# Permissions for selinux_check_access: chpasswd checks the "passwd" permission
+# on itself and exits silently with RC=1 without it.
+allow xdm_t self:passwd passwd;
+
+# Create mailbox (useradd creates /var/mail/<user>)
+allow xdm_t mail_spool_t:dir { add_name create write read getattr search open };
+allow xdm_t mail_spool_t:file { create open read write append getattr setattr lock ioctl map };

@@ -1,0 +1,249 @@
+#!/bin/bash
+# oidc-session-lockdown
+#
+# Per-user desktop menu lockdown for an HM session account.
+# Called by oidc-session-account create (as root) AFTER the account exists.
+# Only the given user's home is touched - normal local users are unaffected.
+#
+#   oidc-session-lockdown <user>
+#
+# No-op unless OIDC_LOCKDOWN_SESSION_UI is true in the central config.
+# Fail-soft: a missing desktop or tool never breaks the login.
+#
+# Removed per HM account (Shut Down + Restart stay available):
+#   KDE    ~/.config/kdeglobals  [KDE Action Restrictions][$i]:
+#          action/switch_user / action/start_new_session = false
+#          ("Log Out" stays: Plasma only offers Shut Down/Restart while the
+#          logout authorization holds -
+#          SessionManagement::canShutdown()/canReboot() are canLogout() && ...
+#          and canLogout() checks the "logout" kiosk key - so logout=false
+#          would also remove Shut Down + Restart. The PAM close_session action
+#          ends the boot instead.)
+#   XFCE   ~/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml:
+#          ShowSwitchUser/ShowSuspend/ShowHibernate/ShowHybridSleep = false
+#   GNOME  per-user gsettings org.gnome.desktop.lockdown
+#          disable-user-switching = true
+#          ("Log Out" stays: it keeps Shut Down/Restart; the PAM close_session
+#          action ends the boot instead.)
+#
+# SECURITY BOUNDARY: UI-level only; a root-capable user can undo it.
+
+set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+OIDC_CONF_FILE="${OIDC_CONFIG:-/etc/oidc-login/oidc-login.conf}"
+
+conf_value() {
+    _key="$1"
+    eval "_env_set=\${$_key+set}"
+    if [ "${_env_set:-}" = "set" ]; then
+        eval "printf '%s' \"\$$_key\""
+        return 0
+    fi
+    [ -f "$OIDC_CONF_FILE" ] || return 0
+    _val="$(sed -n -e "s/^[[:space:]]*${_key}[[:space:]]*=[[:space:]]*//p" \
+        "$OIDC_CONF_FILE" 2>/dev/null | tail -n 1 | tr -d '\r')"
+    case "$_val" in
+        \"*\") _val="${_val#\"}"; _val="${_val%\"}" ;;
+        \'*\') _val="${_val#\'}"; _val="${_val%\'}" ;;
+    esac
+    printf '%s' "$_val"
+}
+
+is_true() {
+    case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on) return 0 ;;
+    esac
+    return 1
+}
+
+USER_NAME="${1:-}"
+[[ -n "$USER_NAME" ]] || { echo "usage: $(basename "$0") <user>" >&2; exit 2; }
+[[ "$(id -u)" == "0" ]] || { echo "FEHLER: root erforderlich" >&2; exit 1; }
+is_true "$(conf_value OIDC_LOCKDOWN_SESSION_UI)" || exit 0
+
+USER_HOME="$(getent passwd "$USER_NAME" 2>/dev/null | cut -d: -f6)"
+USER_UID="$(id -u "$USER_NAME" 2>/dev/null || true)"
+USER_GID="$(id -g "$USER_NAME" 2>/dev/null || true)"
+[[ -n "$USER_UID" && -n "$USER_GID" ]] || exit 0
+[[ -n "$USER_HOME" && "$USER_HOME" != "/" && -d "$USER_HOME" ]] || exit 0
+
+# Create a directory - including missing parents - owned by the target user.
+# `install -d` alone creates the intermediate components as root (0755), which
+# leaves e.g. ~/.config/xfce4 root-owned; xfce4-panel then cannot create
+# ~/.config/xfce4/panel and reports a failed panel load. So the whole missing
+# chain is created top-down with the user as owner.
+user_dir() {
+    local d="$1" cur="$1" missing=() i
+    while [[ ! -d "$cur" ]]; do
+        missing+=("$cur")
+        cur="$(dirname "$cur")"
+        [[ "$cur" != "/" && "$cur" != "." ]] || return 1
+    done
+    for (( i=${#missing[@]}-1; i>=0; i-- )); do
+        install -d -m 700 -o "$USER_UID" -g "$USER_GID" "${missing[$i]}" \
+            2>/dev/null || return 1
+    done
+    return 0
+}
+
+# Repair a directory root created in an earlier run (ownership only, never the
+# contents: a recursive chown could touch unrelated files of the user).
+user_own_dir() {
+    local d="$1" owner
+    [[ -d "$d" && ! -L "$d" ]] || return 0
+    owner="$(stat -c %u "$d" 2>/dev/null || true)"
+    [[ -n "$owner" && "$owner" == "$USER_UID" ]] && return 0
+    chown "$USER_UID:$USER_GID" "$d" 2>/dev/null || true
+}
+
+# Repair every component from $USER_HOME down to <path> (inclusive).
+user_own_chain() {
+    local cur="$1"
+    while [[ "$cur" == "$USER_HOME"/* ]]; do
+        user_own_dir "$cur"
+        cur="$(dirname "$cur")"
+    done
+    return 0
+}
+
+# Install $1 (source) to $2: existing files are overwritten in place (owner and
+# mode preserved), new files are created owned by the target user.
+user_install() {
+    local src="$1" dst="$2"
+    if [[ -f "$dst" ]]; then
+        cat "$src" > "$dst"
+    else
+        user_dir "$(dirname "$dst")" || return 1
+        install -m 644 -o "$USER_UID" -g "$USER_GID" "$src" "$dst"
+    fi
+}
+
+# ---------- KDE: kiosk action restrictions (per user) ----------
+# Only Switch User / Start New Session are removed. "Log Out" is deliberately
+# KEPT: in Plasma the Shut Down and Restart entries are only offered while the
+# logout authorization holds - SessionManagement::canShutdown() and
+# canReboot() are defined as canLogout() && ..., and canLogout() checks the
+# "logout" kiosk key. So "logout=false" would also hide Shut Down + Restart
+# (leaving only "Lock"). A real log off is caught by layer 3 (PAM
+# close_session -> OIDC_LOGOFF_ACTION). Any "logout"/"action/logout" leftover
+# from an earlier install is dropped by the filter below.
+kde_lockdown() {
+    local f="$USER_HOME/.config/kdeglobals" tmp out
+    tmp="$(mktemp)"; out="$(mktemp)"
+    if [[ -f "$f" ]]; then
+        cat "$f" > "$tmp"
+    fi
+    awk '
+        BEGIN { ingroup = 0; seen = 0 }
+        /^\[KDE Action Restrictions\](\[\$i\])?[[:space:]]*$/ {
+            ingroup = 1
+            if (!seen) {
+                seen = 1
+                print "[KDE Action Restrictions][$i]"
+                print "action/switch_user=false"
+                print "action/start_new_session=false"
+            }
+            next
+        }
+        /^\[/ { ingroup = 0 }
+        ingroup && /^[[:space:]]*(logout|action\/logout|action\/switch_user|action\/start_new_session)[[:space:]]*=/ { next }
+        { print }
+        END {
+            if (!seen) {
+                print ""
+                print "[KDE Action Restrictions][$i]"
+                print "action/switch_user=false"
+                print "action/start_new_session=false"
+            }
+        }
+    ' "$tmp" > "$out"
+    user_install "$out" "$f" || true
+    # Repair ownership of ~/.config (root-created in an older run would keep
+    # KDE from writing its fresh config).
+    user_own_chain "$(dirname "$f")"
+    rm -f "$tmp" "$out"
+}
+
+# ---------- XFCE: hide the logout-dialog buttons (per user) ----------
+xfce_set_bool() {
+    local f="$1" name="$2" line
+    line="    <property name=\"$name\" type=\"bool\" value=\"false\"/>"
+    if grep -q "name=\"$name\"" "$f" 2>/dev/null; then
+        sed -i "s#^[[:space:]]*<property name=\"$name\"[^/]*/>#$line#" "$f"
+    elif grep -q '<property name="shutdown" type="empty">' "$f" 2>/dev/null; then
+        sed -i "/<property name=\"shutdown\" type=\"empty\">/a\\
+$line" "$f"
+    else
+        sed -i "/<\\/channel>/i\\
+$line" "$f"
+    fi
+}
+
+xfce_lockdown() {
+    local f="$USER_HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml" tmp
+    tmp="$(mktemp)"
+    if [[ -f "$f" ]]; then
+        cat "$f" > "$tmp"
+    else
+        cat > "$tmp" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+
+<channel name="xfce4-session" version="1.0">
+  <property name="shutdown" type="empty">
+  </property>
+</channel>
+XML
+    fi
+    xfce_set_bool "$tmp" ShowSwitchUser
+    xfce_set_bool "$tmp" ShowSuspend
+    xfce_set_bool "$tmp" ShowHibernate
+    xfce_set_bool "$tmp" ShowHybridSleep
+    user_install "$tmp" "$f" || true
+    # Repair the chain: an older run created ~/.config/xfce4 and
+    # ~/.config/xfce4/xfconf as root, which stops xfce4-panel from creating
+    # ~/.config/xfce4/panel -> "panel failed to load".
+    user_own_chain "$(dirname "$f")"
+    rm -f "$tmp"
+}
+
+# ---------- GNOME: per-user dconf lockdown ----------
+gnome_lockdown() {
+    command -v gsettings >/dev/null 2>&1 || return 0
+    local rt
+    rt="$(mktemp -d)"
+    chown "$USER_UID:$USER_GID" "$rt" 2>/dev/null || true
+    chmod 700 "$rt" 2>/dev/null || true
+    if command -v dbus-run-session >/dev/null 2>&1; then
+        runuser -u "$USER_NAME" -- env HOME="$USER_HOME" \
+            XDG_CONFIG_HOME="$USER_HOME/.config" XDG_RUNTIME_DIR="$rt" \
+            dbus-run-session -- gsettings set \
+            org.gnome.desktop.lockdown disable-user-switching true \
+            >/dev/null 2>&1 || true
+    else
+        runuser -u "$USER_NAME" -- env HOME="$USER_HOME" \
+            XDG_CONFIG_HOME="$USER_HOME/.config" \
+            gsettings set org.gnome.desktop.lockdown disable-user-switching true \
+            >/dev/null 2>&1 || true
+    fi
+    rm -rf "$rt"
+    user_own_chain "$USER_HOME/.config/dconf"
+}
+
+# Apply only for the desktops that are actually installed.
+if command -v plasmashell >/dev/null 2>&1 \
+   || [[ -f /usr/share/xsessions/plasma.desktop ]] \
+   || [[ -f /usr/share/wayland-sessions/plasma.desktop ]]; then
+    kde_lockdown
+fi
+if command -v xfce4-session >/dev/null 2>&1 \
+   || [[ -f /usr/share/xsessions/xfce.desktop ]] \
+   || [[ -f /usr/share/xsessions/xubuntu.desktop ]]; then
+    xfce_lockdown
+fi
+if command -v gnome-shell >/dev/null 2>&1 \
+   || [[ -f /usr/share/xsessions/gnome.desktop ]] \
+   || [[ -f /usr/share/wayland-sessions/gnome.desktop ]]; then
+    gnome_lockdown
+fi
+exit 0

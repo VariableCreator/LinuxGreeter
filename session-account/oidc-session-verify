@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""oidc-session-verify - is there a valid HM/OIDC session behind this cookie?
+
+The greeter user sddm may run `oidc-session-account create` as root through a
+NOPASSWD sudoers rule, so everything it sends on stdin is caller-controlled.
+This helper is the proof that a successful HM login really happened: the RP
+session cookie is sent to the protected page and ONLY the status code is
+judged:
+
+    200         logged in            -> valid       (exit 0)
+    302/303     not logged in        -> invalid      (exit 2)
+    500         invalid session      -> invalid      (exit 2)
+    anything else                   -> invalid      (exit 2)
+
+Redirects are NOT followed: following one would land on the login page and
+answer 200 for somebody who is not logged in at all.
+
+Usage:
+    oidc-session-verify            # session cookie value on stdin, one line
+
+Never pass the cookie as an argument: argv is world-readable in /proc and the
+value would show up in 'ps' (same rule as the stdin protocol in
+oidc-login/src/mainwindow.cpp).
+
+Configuration (central config, no duplicate defaults here):
+    OIDC_VERIFY_URL       protected page, e.g. https://login.cs.hm.edu/labaccess/
+    OIDC_RP_COOKIE        cookie NAME for the Cookie header (mod_auth_openidc_session)
+    OIDC_VERIFY_TIMEOUT   seconds for the whole request
+
+Output:
+    "HTTP <code>" on stdout (metadata only - never a value), diagnostics on
+    stderr.
+
+Exit codes:
+    0   session valid (HTTP 200)
+    1   could not verify (network, TLS, timeout) - the caller must FAIL CLOSED
+    2   session invalid (any status other than 200)
+    3   usage (empty stdin, no URL/cookie name configured, arguments given)
+"""
+import os
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+# Central config: /etc/oidc-login/oidc-login.conf (override via OIDC_CONFIG).
+# The repository copy is the fallback while running straight from the tree.
+sys.path.insert(0, "/etc/oidc-login")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "config"))
+try:
+    from oidc_config import load_config as _oidc_load_config
+    _oidc_load_config()
+except Exception:
+    pass
+
+# Exit codes (kept in sync with the header and with oidc-session-account).
+EXIT_OK = 0
+EXIT_UNREACHABLE = 1
+EXIT_INVALID = 2
+EXIT_USAGE = 3
+
+# Only the status code matters, so the body is capped (never read a whole page
+# into a root process just to throw it away).
+MAX_BODY = 1 << 16
+
+# Fallback timeout in seconds when the config value is missing or broken.
+DEFAULT_TIMEOUT = 10.0
+
+# User agent: tells the server logs which client made the probe.
+USER_AGENT = "oidc-session-verify/1.0"
+
+
+# Environment value with fallback (central config filled os.environ above).
+def _env(name, default=""):
+    value = (os.environ.get(name) or "").strip()
+    return value or default
+
+
+# Quiet helper: one line on stderr, never a traceback.
+def _err(message):
+    sys.stderr.write("oidc-session-verify: %s\n" % message)
+
+
+# Every 3xx becomes an HTTPError instead of being followed.
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Opener for the probe:
+#   * no proxies  - an ambient http_proxy/HTTPS_PROXY must never be able to
+#                   answer the check (sudo resets the environment here, but the
+#                   helper is also callable as plain root);
+#   * TLS verify  - system CA store, no verify=False;
+#   * no redirect - see _NoRedirect.
+def build_opener():
+    context = ssl.create_default_context()
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=context),
+        _NoRedirect,
+    )
+
+
+# Status code of the protected page for this cookie. Raises on network/TLS
+# errors (the caller maps that to "cannot verify", i.e. fail closed).
+def probe(url, cookie_name, cookie_value, timeout):
+    request = urllib.request.Request(url, method="GET")
+    # Sent with the first request only - it must never travel to a redirect
+    # target (defence in depth, _NoRedirect already stops that).
+    request.add_unredirected_header("Cookie",
+                                    "%s=%s" % (cookie_name, cookie_value))
+    request.add_header("User-Agent", USER_AGENT)
+    request.add_header("Connection", "close")
+    opener = build_opener()
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            code = response.status
+            response.read(MAX_BODY)
+            return code
+    except urllib.error.HTTPError as exc:
+        # 302/303/401/403/500 - the status is the answer.
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return exc.code
+
+
+def main(argv):
+    # argv-free by contract: the cookie is a secret and argv is world-readable.
+    if argv:
+        _err("usage: oidc-session-verify < session-cookie (stdin only)")
+        return EXIT_USAGE
+
+    url = _env("OIDC_VERIFY_URL")
+    cookie_name = _env("OIDC_RP_COOKIE")
+    try:
+        timeout = float(_env("OIDC_VERIFY_TIMEOUT", str(DEFAULT_TIMEOUT)))
+    except ValueError:
+        timeout = DEFAULT_TIMEOUT
+    if timeout <= 0:
+        timeout = DEFAULT_TIMEOUT
+
+    # One cookie value, no trailing line break (base64 -d adds one).
+    cookie_value = sys.stdin.readline().rstrip("\r\n")
+    if not cookie_value:
+        _err("no session cookie on stdin")
+        return EXIT_USAGE
+    if not url or not cookie_name:
+        _err("OIDC_VERIFY_URL / OIDC_RP_COOKIE not configured")
+        return EXIT_USAGE
+
+    try:
+        code = probe(url, cookie_name, cookie_value, timeout)
+    except Exception as exc:
+        # No traceback and nothing sensitive in the message: the class name
+        # says whether it was DNS, TLS or a timeout - that is enough.
+        _err("request failed: %s" % exc.__class__.__name__)
+        print("HTTP 000")
+        return EXIT_UNREACHABLE
+
+    print("HTTP %d" % code)
+    return EXIT_OK if code == 200 else EXIT_INVALID
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
