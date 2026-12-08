@@ -60,6 +60,12 @@ Rectangle {
   property color rebootColor  : config.rebootColor  ? config.rebootColor  : "#fb8c00"
   property color powerColor   : config.powerColor   ? config.powerColor   : "#ff1744"
 
+  // ---- Sign-in card colors (theme.conf: fieldColor/fieldTextColor)
+  // Username/password fields: solid white surface on the translucent card.
+  property color fieldColor     : config.fieldColor     ? config.fieldColor     : "#FFFFFF"
+  // Text typed into those fields (dark - white would be invisible on white).
+  property color fieldTextColor : config.fieldTextColor ? config.fieldTextColor : "#1A1C22"
+
   readonly property color defaultBg : primaryShade ? primaryShade : "#1e88e5"
 
   //
@@ -96,6 +102,11 @@ Rectangle {
   property bool lockActive: showLockScreen
   property bool lockAnimating: false
   property bool loginFailed: false
+  // One-session-per-boot: true when /run/hm-session-used exists (written by the
+  // PAM open_session hook). The sign-in fields and the HM button are then
+  // hidden and only Restart + Shut Down remain.
+  property bool sessionUsed: false
+  property bool sessionProbeDone: false
 
   // ---- Screensaver / auto-lock ----
   // Seconds without any input until the lock screen appears.
@@ -129,7 +140,7 @@ Rectangle {
   // HM login (oidc-login browser, launched from the greeter)
   //
   readonly property string oidcLoginCommand   : config.oidcLoginCommand ? config.oidcLoginCommand : "/usr/bin/oidc-login"
-  readonly property string hmLoginLabel       : config.hmLoginLabel ? config.hmLoginLabel : "HM Anmeldung"
+  readonly property string hmLoginLabel       : config.hmLoginLabel ? config.hmLoginLabel : "HM-Anmeldung"
   readonly property bool   hmLoginAutostart   : (config.hmLoginAutostart && config.hmLoginAutostart === "true")
 
   //
@@ -244,16 +255,76 @@ Rectangle {
   }
 
   function triggerLogin() {
+    if (maya_root.sessionUsed)
+      return
     if (maya_root.lockActive) {
       maya_root.dismissLock()
       return
     }
     maya_root.tryLogin()
   }
+
+  // One-session-per-boot fallback: check the volatile marker written by the
+  // PAM open_session hook. If it exists this boot was already used -> lock the
+  // sign-in UI (only Restart + Shut Down remain). The probe runs through the
+  // GreeterProcess plugin; if that module is missing the normal login stays
+  // available (graceful degradation, as with the HM login button).
+  function checkSessionUsed() {
+    if (maya_root.sessionProbe === null) {
+      try {
+        maya_root.sessionProbe = Qt.createQmlObject(
+          "import QtQuick 2.0; import GreeterProcess 1.0; Process { }",
+          maya_root, "sessionProbe")
+      } catch (e) {
+        maya_root.sessionProbe = null
+      }
+    }
+    if (maya_root.sessionProbe === null) {
+      maya_root.afterSessionProbe(false)
+      return
+    }
+    maya_root.sessionProbe.finished.connect(function(code) {
+      maya_root.afterSessionProbe(code === 0)
+    })
+    maya_root.sessionProbe.errorOccurred.connect(function(msg) {
+      maya_root.afterSessionProbe(false)
+    })
+    maya_root.sessionProbe.program = "/bin/sh"
+    maya_root.sessionProbe.arguments = ["-c", "test -f /run/hm-session-used"]
+    if (!maya_root.sessionProbe.start())
+      maya_root.afterSessionProbe(false)
+  }
+
+  function afterSessionProbe(used) {
+    // Guard against being called twice (finished + errorOccurred).
+    if (maya_root.sessionProbeDone)
+      return
+    maya_root.sessionProbeDone = true
+    maya_root.sessionUsed = used
+    if (used) {
+      maya_root.lockActive = false
+      maya_root.lockAnimating = false
+      maya_root.hmFallbackHint = false
+      prompt_txt.text = ""
+      maya_root.forceActiveFocus()
+      return
+    }
+    if (maya_root.hmLoginAutostart)
+      maya_root.launchHmLogin()
+    if (!maya_root.lockActive) {
+      if (maya_username.text === "")
+        maya_username.focus = true
+      else
+        maya_password.focus = true
+    }
+  }
   //
   // Lazily created Process object (GreeterProcess module, see greeter-process/)
   //
   property var hmLoginProcess : null
+  // Lazily created Process used to probe /run/hm-session-used (see
+  // checkSessionUsed); same plugin as hmLoginProcess.
+  property var sessionProbe : null
 
 
   LayoutMirroring.enabled: Qt.locale().textDirection == Qt.RightToLeft
@@ -372,6 +443,8 @@ Rectangle {
   }
 
   function launchHmLogin() {
+    if (maya_root.sessionUsed)
+      return
     if (maya_root.hmLoginProcess && maya_root.hmLoginProcess.running)
       return
 
@@ -506,6 +579,8 @@ Rectangle {
   signal tryLogin()
 
   onTryLogin : {
+    if (maya_root.sessionUsed)
+      return
     maya_root.hmFallbackHint = false
     maya_root.loginFailed = false
 
@@ -694,6 +769,8 @@ Rectangle {
     interval: maya_root.lockAfterSeconds * 1000
     running: maya_root.lockAfterSeconds > 0 && maya_root.showLockScreen
     onTriggered: {
+      if (maya_root.sessionUsed)
+        return
       if (maya_root.lockActive || maya_root.lockAnimating)
         return
       // Never dim the screen out from under an active (auto-)login or while
@@ -726,6 +803,8 @@ Rectangle {
       // the focus for the root item first, then for the password field.
       maya_root.forceActiveFocus()
       maya_root.noteActivity()
+      if (maya_root.sessionUsed)
+        return
       if (maya_username.text === "")
         maya_username.focus = true
       else
@@ -950,6 +1029,7 @@ Rectangle {
         anchors.margins: 28
         spacing: 12
         Text {
+          visible: !maya_root.sessionUsed
           text: textConstants.userName
           color: textColor
           opacity: 0.75
@@ -957,11 +1037,14 @@ Rectangle {
           font.family: maya_root.uiFontFamily
         }
         Rectangle {
+          visible: !maya_root.sessionUsed
           anchors.left: parent.left
           anchors.right: parent.right
           height: 38
           radius: 6
-          color: glassField
+          // Solid white input surface (theme.conf: fieldColor); the typed text
+          // uses a dark fieldTextColor, otherwise it would be invisible.
+          color: maya_root.fieldColor
           border.color: accentColor
           border.width: 0
           TextBox {
@@ -973,7 +1056,7 @@ Rectangle {
             borderColor: Qt.rgba(0,0,0,0)
             focusColor: Qt.rgba(0,0,0,0)
             hoverColor: Qt.rgba(0,0,0,0)
-            textColor: textColor
+            textColor: maya_root.fieldTextColor
             font.pixelSize: 15
             text: ""
             KeyNavigation.tab: maya_password
@@ -982,6 +1065,7 @@ Rectangle {
           }
         }
         Text {
+          visible: !maya_root.sessionUsed
           text: textConstants.password
           color: textColor
           opacity: 0.75
@@ -989,11 +1073,14 @@ Rectangle {
           font.family: maya_root.uiFontFamily
         }
         Rectangle {
+          visible: !maya_root.sessionUsed
           anchors.left: parent.left
           anchors.right: parent.right
           height: 38
           radius: 6
-          color: glassField
+          // Solid white input surface (theme.conf: fieldColor), like the
+          // username field; the password dots use the dark fieldTextColor.
+          color: maya_root.fieldColor
           border.color: maya_root.loginFailed ? failureText : Qt.rgba(0,0,0,0)
           border.width: 2
           PasswordBox {
@@ -1005,8 +1092,10 @@ Rectangle {
             borderColor: Qt.rgba(0,0,0,0)
             focusColor: Qt.rgba(0,0,0,0)
             hoverColor: Qt.rgba(0,0,0,0)
-            textColor: textColor
-            image: Qt.resolvedUrl("images/ic_warning_white_24px.svg")
+            textColor: maya_root.fieldTextColor
+            // Dark warning icon: the field surface is white now, so the white
+            // ic_warning_white_24px.svg would be invisible here.
+            image: Qt.resolvedUrl("images/ic_warning_dark_24px.svg")
             tooltipEnabled: true
             tooltipText: textConstants.capslockWarning
             tooltipFG: textColor
@@ -1026,6 +1115,7 @@ Rectangle {
 
         Button {
           id: maya_login
+          visible: !maya_root.sessionUsed
           anchors.left: parent.left
           anchors.right: parent.right
           height: 38
@@ -1049,21 +1139,36 @@ Rectangle {
         }
         Button {
           id: maya_hm_login
+          visible: !maya_root.sessionUsed
           anchors.left: parent.left
           anchors.right: parent.right
           height: 38
           enabled: !(maya_root.hmLoginProcess && maya_root.hmLoginProcess.running)
           text: maya_root.hmLoginLabel
-          color: accentHMColor
-          textColor: textColor
+          // CI red (theme.conf: accentHMColor) so the HM login is clearly
+          // separated from the blue "Login" button above it.
+          color: maya_root.accentHMColor
+          textColor: "white"
           borderColor: Qt.rgba(1,1,1,0.18)
-          pressedColor: Qt.rgba(1,1,1,0.05)
-          activeColor: Qt.rgba(1,1,1,0.16)
+          pressedColor: Qt.darker(maya_root.accentHMColor, 1.3)
+          activeColor: Qt.lighter(maya_root.accentHMColor, 1.15)
           font.pixelSize: 14
           font.weight: Font.DemiBold
           KeyNavigation.tab: maya_reboot
           KeyNavigation.backtab: maya_login
           onClicked: maya_root.launchHmLogin()
+        }
+        Text {
+          visible: maya_root.sessionUsed
+          text: qsTr("Diese Sitzung wurde bereits genutzt.\nBitte neu starten oder herunterfahren.")
+          color: textColor
+          opacity: 0.9
+          font.pixelSize: 15
+          font.family: maya_root.uiFontFamily
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.WordWrap
+          anchors.left: parent.left
+          anchors.right: parent.right
         }
       }
     }
@@ -1173,15 +1278,10 @@ Rectangle {
     // Start the idle countdown once the greeter is up (guarded, see
     // noteActivity).
     maya_root.noteActivity()
-    // Start the oidc-login browser automatically (optional, see theme.conf)
-    if (maya_root.hmLoginAutostart)
-      maya_root.launchHmLogin()
-
-    if (maya_root.lockActive)
-      return
-    if (maya_username.text === "")
-      maya_username.focus = true
-    else
-      maya_password.focus = true
+    // One-session-per-boot: probe /run/hm-session-used BEFORE showing the
+    // sign-in fields or starting the HM browser. afterSessionProbe() then
+    // either locks the UI down to Restart + Shut Down or starts the optional
+    // HM autologin and focuses the first field.
+    maya_root.checkSessionUsed()
   }
 }

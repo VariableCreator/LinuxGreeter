@@ -13,6 +13,7 @@
 class CredentialBridge;
 class QWebChannel;
 class QWebEnginePage;
+class QWebEngineProfile;
 class QPushButton;
 class QTimer;
 
@@ -26,7 +27,13 @@ class RequestInterceptor : public QWebEngineUrlRequestInterceptor
     Q_OBJECT
 
 public:
-    explicit RequestInterceptor(CredentialBridge *bridge, QObject *parent = nullptr);
+    // The profile is passed in by MainWindow: the browser uses a dedicated
+    // off-the-record profile (no storage name), so neither the IdP cookies nor
+    // the password/URL cache are written to disk. A null pointer falls back to
+    // the built-in default profile (only used by tests).
+    explicit RequestInterceptor(CredentialBridge *bridge,
+                                QWebEngineProfile *profile = nullptr,
+                                QObject *parent = nullptr);
 
     virtual void interceptRequest(QWebEngineUrlRequestInfo &info) override;
 
@@ -52,6 +59,8 @@ private:
     QStringList helperApplicationParams;
     QString sessionAccountCommand;
     CredentialBridge *m_bridge = nullptr;
+    // Profile whose cookie store is watched for the session cookies.
+    QWebEngineProfile *m_profile = nullptr;
     bool m_quiet = false;
     // Auto-login: on success additionally emits the captured credentials
     // (percent-encoded, see emitAutoLogin) on stdout so the greeter
@@ -82,7 +91,11 @@ class CustomWebEnginePage : public QWebEnginePage
     Q_OBJECT
 
 public:
-    explicit CustomWebEnginePage(QObject* parent = nullptr) : QWebEnginePage(parent) {};
+    // The page is bound to the window's off-the-record profile so that popups
+    // and the main view share one in-memory cookie store (see MainWindow).
+    explicit CustomWebEnginePage(QWebEngineProfile *profile,
+                                 QObject* parent = nullptr)
+        : QWebEnginePage(profile, parent) {};
 
 protected:
     QWebEnginePage* createWindow(WebWindowType type) override;
@@ -120,6 +133,10 @@ private:
     QStringList captureMatchPatterns = QStringList();
     Ui::MainWindow *ui;
     bool isInitiallyShown;
+    // Off-the-record profile (no storage name) shared by all pages of the
+    // window: cookies and cache stay in RAM, so the kiosk browser leaves no
+    // IdP session or credential data behind on disk.
+    QWebEngineProfile *m_profile = nullptr;
     CredentialBridge *m_credentialBridge = nullptr;
     QWebChannel *m_webChannel = nullptr;
     // Cancel button in the status bar (in the SDDM greeter there is no

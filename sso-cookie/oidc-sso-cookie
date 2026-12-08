@@ -23,23 +23,23 @@ Invocation in user context (session autostart, see
     --wait-for-firefox internal: wait until Firefox exits, then insert cookies (watcher mode)
 
 Flow:
-  1. Read the spool directory written by the root script during HM login
-     (~/.cache/oidc-login/sso-cookies/, one file per cookie,
-     0600, owned by the user).
-     If it is missing: nothing to do (exit 0).
+  1. Ask oidc-cred for the sso-cookies grant written by the root script during
+     the HM login. The grant is root-owned (0600) and unreadable for the
+     account; oidc-cred hands the content over on stdout.
+     If there is no grant: nothing to do (exit 0).
   2. Determine the Firefox profile (native, Snap, Flatpak); if none
      exists, one is created. Firefox itself creates the
      cookies.sqlite schema (short headless run) - no schema is
      rebuilt by hand, because the moz_cookies columns differ
      between versions (schema 13 vs. 17).
-  3. Insert all cookie files (only columns present in the DB)
-     and delete the spool.
+  3. Insert all cookies (only columns present in the DB), report the secret
+     as consumed, and let the grant disappear with the last consumer.
 
 Environment (central config /etc/oidc-login/oidc-login.conf):
   OIDC_FIREFOX_TIMEOUT  wait time for a running Firefox to exit (seconds)
 
 Security: the cookies are the user's SSO session; they live only in
-the user's own profile (and briefly in the spool, 0600) and expire with
+the user's own profile and expire with
 their own expiry date (IdP session at the HM IdP: about 1 hour).
 """
 import base64
@@ -66,6 +66,14 @@ try:
     _oidc_load_config()
 except Exception:
     pass
+# Credential client (root worker via `sudo -n`). Missing during a partial
+# installation: then there is simply no cookie grant (fail-soft, exit 0).
+try:
+    from oidc_cred import cred_finish as _cred_finish
+    from oidc_cred import cred_get as _cred_get
+except Exception:
+    _cred_get = None
+    _cred_finish = None
 
 
 class DatabaseLocked(Exception):
@@ -84,11 +92,8 @@ def _int_env(name):
         return 0
 
 
-# Spool directory inside the account home (from config; no hard-coded path).
-SPOOL_DIR_REL = os.environ.get("OIDC_SSO_SPOOL_REL", "")
-
-REQUIRED_KEYS = ("name", "host", "path", "expiry", "secure", "httponly",
-                 "value_b64")
+# Root-owned cookie grant: the session account cannot read it, oidc-cred hands
+# the content over on stdout (see session-helpers/oidc-cred).
 PROFILE_NAME = "hm-sso"
 # Injection defaults. QtWebEngine/QNetworkCookie knows neither SameSite nor
 # partition key - so the greeter cannot supply these fields. They are
@@ -101,12 +106,12 @@ SAME_SITE_LAX = 1
 SCHEME_MAP = 3
 ORIGIN_ATTRIBUTES = ""
 # Expiry given to a cookie without its own (session cookies).
-# Why this is needed (measured on 01.10. with Firefox 156):
-#   * Firefox does not store pure session cookies in moz_cookies at all -
+# Why this is needed:
+#   * Firefox does not store pure session cookies in moz_cookies -
 #     they only live in the running browser's memory.
 #   * An inserted row with expiry = 0 counts as "1.1.1970" in new versions,
 #     i.e. expired, and is NEVER sent. The cookie was then in the database,
-#     but the browser still showed the login page - exactly the bug the
+#     but the browser still showed the login page - the bug the
 #     handover is supposed to fix.
 # The greeter supplies 0 for session cookies (Qt: isSessionCookie), so a
 # real, limited expiry is set here: 12 h by default (one desktop session;
@@ -148,48 +153,6 @@ def home():
     return os.path.expanduser("~")
 
 
-def spool_dir():
-    """Path of the spool directory holding one file per cookie.
-
-    Empty when OIDC_SSO_SPOOL_REL is not configured - then there is no
-    spool to read (the config file owns the path).
-    """
-    if not SPOOL_DIR_REL:
-        return ""
-    return os.path.join(home(), SPOOL_DIR_REL)
-
-
-def read_spool_file(path):
-    """Read one spool file (key=value, value_b64 -> value)."""
-    data = {}
-    with io.open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            data[key.strip()] = value.strip()
-    missing = [k for k in REQUIRED_KEYS if k not in data]
-    if missing:
-        raise ValueError("spool %s incomplete (missing: %s)"
-                         % (path, ", ".join(missing)))
-    try:
-        data["value"] = base64.b64decode(data["value_b64"]).decode(
-            "utf-8", "replace")
-    except Exception as exc:
-        raise ValueError("spool %s: value_b64 invalid (%s)" % (path, exc))
-    try:
-        data["expiry"] = int(data["expiry"])
-    except ValueError:
-        data["expiry"] = 0
-    data["secure"] = 1 if str(data["secure"]).strip() == "1" else 0
-    data["httponly"] = 1 if str(data["httponly"]).strip() == "1" else 0
-    if not data["path"]:
-        data["path"] = "/"
-    data["host"] = normalize_host(data["host"], data["name"])
-    return data
-
-
 def is_ip_literal(host):
     """IP address (v4/v6) instead of hostname? IPv6 possibly in brackets."""
     bare = host.strip().strip("[]")
@@ -211,7 +174,7 @@ def normalize_host(host, name=""):
     WITHOUT - Qt/QNetworkCookie does not reveal this distinction. Hence:
       * hostnames (login.cs.hm.edu, sso.hm.edu) get the dot,
       * IP literals NEVER: a dot matches no host there, the cookie
-        would never be sent (send proof in tests/e2e-cookie.sh),
+        would never be sent,
       * __Host- prefixed cookies NEVER: the prefix requires host-only (no
         domain attribute) - a dot contradicts that.
     """
@@ -224,36 +187,46 @@ def normalize_host(host, name=""):
     return "." + bare
 
 
-def read_all_spools():
-    """Collect all spooled cookies: (cookies, used_sources).
+def parse_grant(text):
+    """Parse the sso-cookies grant (the create stdin protocol, one line/cookie).
 
-    The spool directory yields one cookie per file. Broken files are
-    skipped (warning on stderr) so ONE defective cookie does not block all."""
+    Line: name_b64<TAB>value_b64<TAB>host<TAB>path<TAB>expiry<TAB>secure<TAB>httponly
+    The grant file is root-owned (0600); this parser only ever sees its content
+    handed over by oidc-cred, never the file itself.
+    """
     cookies = []
-    used = []
-    path = spool_dir()
-    if not path or not os.path.isdir(path):
-        return cookies, used
-    try:
-        names = sorted(os.listdir(path))
-    except OSError:
-        return cookies, used
-    if not names:
-        return cookies, used
-    used.append(path)
-    for name in names:
-        if name.startswith("."):
+    for line in (text or "").splitlines():
+        line = line.rstrip("\r")
+        if not line:
             continue
-        full = os.path.join(path, name)
-        if not os.path.isfile(full):
+        fields = line.split("\t")
+        if len(fields) < 2:
+            continue
+        while len(fields) < 7:
+            fields.append("")
+        name_b64, value_b64, host, path, expiry, secure, httponly = fields[:7]
+        try:
+            name = base64.b64decode(name_b64).decode("utf-8", "replace")
+            value = base64.b64decode(value_b64).decode("utf-8", "replace")
+        except Exception:
+            continue
+        if not name or not host:
             continue
         try:
-            cookies.append(read_spool_file(full))
-        except Exception:
-            # Broken/partial spool file: skip it silently (the good cookies
-            # must still be transferred; the file disappears with the spool).
-            continue
-    return cookies, used
+            expiry_seconds = int(expiry)
+        except ValueError:
+            expiry_seconds = 0
+        cookies.append({
+            "name": name,
+            "value_b64": value_b64,
+            "value": value,
+            "host": normalize_host(host, name),
+            "path": path or "/",
+            "expiry": expiry_seconds,
+            "secure": 1 if str(secure).strip() == "1" else 0,
+            "httponly": 1 if str(httponly).strip() == "1" else 0,
+        })
+    return cookies
 
 
 def find_root():
@@ -541,7 +514,7 @@ def wait_for_firefox_exit(user, timeout):
     return not firefox_running(user)
 
 
-def spawn_watcher(profile_path):
+def spawn_watcher(profile_path, grant_text=None):
     """Start ourselves in the background and wait for Firefox to exit.
 
     Why: XFCE (and others) restore the session on login and start
@@ -550,17 +523,29 @@ def spawn_watcher(profile_path):
     lost (Firefox keeps cookies in memory). So the watcher waits until
     Firefox has exited and then inserts the cookie - on the next start
     the session is there without credentials.
+
+    In grants mode the caller passes the cookie grant on stdin: the watcher is
+    detached (new session), so it is no longer a descendant of the login
+    script and oidc-cred would refuse it.
     """
     argv = [sys.executable, os.path.abspath(__file__), "--wait-for-firefox"]
     if profile_path:
         argv += ["--profile-path", profile_path]
     try:
-        subprocess.Popen(argv, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                         start_new_session=True)
-        return True
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE if grant_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
     except Exception:
         return False
+    if grant_text is not None:
+        try:
+            proc.stdin.write(grant_text.encode("utf-8"))
+            proc.stdin.close()
+        except Exception:
+            return False
+    return True
 
 
 def ensure_cookies_db(profile_path):
@@ -569,7 +554,8 @@ def ensure_cookies_db(profile_path):
     Returns True if the DB (now) exists. Firefox is started once briefly
     headless with exactly this profile; afterwards we wait for it to exit
     up to OIDC_FIREFOX_TIMEOUT. If no Firefox binary exists, False is
-    returned (spool kept for later).
+    returned (the claim is released again; the secret itself is removed by
+    the end-of-session sweep in that case).
     """
     db = os.path.join(profile_path, "cookies.sqlite")
     if os.path.exists(db):
@@ -724,39 +710,10 @@ def _insert_row(db_path, cookie, cols):
 
 
 
-def remove_spool(path):
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-    except Exception:
-        # Not removable (permissions?): it simply stays for the next run.
-        pass
-
-
-def remove_spool_dir(path):
-    """Empty the spool directory (delete the files inside). The directory
-    itself stays (0700, owned by the user) - it is deleted with the home
-    and does no harm."""
-    if not path:
-        return
-    try:
-        names = os.listdir(path)
-    except FileNotFoundError:
-        return
-    except Exception:
-        return
-    for name in names:
-        if name.startswith("."):
-            continue
-        full = os.path.join(path, name)
-        if os.path.isfile(full):
-            remove_spool(full)
-
-
 def main(argv):
     wait_for_firefox = False
     no_watch = False
+    forced_profile = ""
     i = 1
     while i < len(argv):
         arg = argv[i]
@@ -766,14 +723,38 @@ def main(argv):
         elif arg == "--no-watch":
             no_watch = True
             i += 1
+        elif arg == "--profile-path":
+            # Used by the detached watcher (spawn_watcher): it must not
+            # re-discover the profile while Firefox is closing.
+            if i + 1 >= len(argv):
+                return fail("--profile-path needs a value", code=2)
+            forced_profile = argv[i + 1]
+            i += 2
         elif arg in ("-h", "--help"):
             print(__doc__)
             return 0
         else:
             return fail("unknown option: %s (see --help)" % arg, code=2)
 
-    cookies, _used_sources = read_all_spools()
-    # Filter out empty/broken entries (read_all_spools skips unusable files).
+    # Credential source: the root-owned grant, read through oidc-cred.
+    grant_text = None
+    if wait_for_firefox:
+        # Detached watcher: the parent handed the grant over on stdin (a new
+        # session is no longer a descendant of the login script, so oidc-cred
+        # would refuse it - and the parent already booked the claim).
+        grant_text = sys.stdin.read()
+        cookies = parse_grant(grant_text)
+    else:
+        payload = _cred_get("sso-cookies") if _cred_get else None
+        grant_text = payload.decode("utf-8", "replace") if payload else ""
+        cookies = parse_grant(grant_text) if grant_text else []
+
+    # Only the process that holds the claim books it (never the watcher).
+    def finish(used):
+        if not wait_for_firefox and _cred_finish:
+            _cred_finish("sso-cookies", used=used)
+
+    # Filter out empty/broken entries.
     todo = [c for c in cookies if c.get("name") and c.get("host") and c.get("value")]
     if not todo:
         # Only clean up orphaned leftover profiles, otherwise nothing to do.
@@ -786,21 +767,25 @@ def main(argv):
                 os.rmdir(stray)
             except OSError:
                 pass
+        finish(False)
         return 0
     cookies = todo
-    # Determine the profile.
+    # Determine the profile (the watcher gets it from the parent).
     root = find_root()
     parser = read_profiles_ini(root)
-    profile_path = choose_profile(root, parser)
-    if profile_path is None:
-        os.makedirs(root, mode=0o700, exist_ok=True)
-        profile_path = create_profile(root)
-        parser = read_profiles_ini(root)
+    if forced_profile:
+        profile_path = forced_profile
     else:
-        # For an existing profile, make sure it is marked as default
-        # if the ini has no default at all (otherwise it is undetermined
-        # which profile Firefox starts).
-        ensure_default_profile(root, profile_path)
+        profile_path = choose_profile(root, parser)
+        if profile_path is None:
+            os.makedirs(root, mode=0o700, exist_ok=True)
+            profile_path = create_profile(root)
+            parser = read_profiles_ini(root)
+        else:
+            # For an existing profile, make sure it is marked as default
+            # if the ini has no default at all (otherwise it is undetermined
+            # which profile Firefox starts).
+            ensure_default_profile(root, profile_path)
     user = current_user()
 
     if wait_for_firefox:
@@ -811,12 +796,16 @@ def main(argv):
         timeout = _int_env("OIDC_FIREFOX_TIMEOUT")
         if timeout > 0:
             if not wait_for_firefox_exit(user, timeout):
-                # Firefox keeps running - spool stays, watcher retries later
-                if not no_watch:
-                    spawn_watcher(profile_path)
+                # Firefox keeps running: hand the cookies to the watcher. It
+                # holds the data from now on, so the claim counts as used.
+                if not no_watch and spawn_watcher(profile_path, grant_text):
+                    finish(True)
+                else:
+                    finish(False)
                 return 2
 
     if not ensure_cookies_db(profile_path):
+        finish(False)
         return 3
     failed = []
     locked = False
@@ -831,16 +820,19 @@ def main(argv):
                 break
             failed.append((cookie.get("name", "?"), str(exc)))
     if locked:
-        if not no_watch:
-            spawn_watcher(profile_path)
+        if not no_watch and spawn_watcher(profile_path, grant_text):
+            finish(True)
+        else:
+            finish(False)
         return 2
     if failed:
         # Broken cookies must not block good ones: partial success counts.
         # Only if NOTHING at all was transferred is it an error (exit 1).
         if len(failed) >= len(cookies):
+            finish(False)
             return 1
-    # Success (including partial success): empty the spool directory.
-    remove_spool_dir(spool_dir())
+    # Success (including partial success): book the claim.
+    finish(True)
     return 0
 
 

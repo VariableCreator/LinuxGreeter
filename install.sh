@@ -54,18 +54,37 @@ MODULE_NAME="GreeterProcess"
 SESSION_SRC="$SCRIPT_DIR/session-account"
 SESSION_ACCOUNT="/usr/local/sbin/oidc-session-account"
 SESSION_CLEANUP="/usr/local/sbin/oidc-session-cleanup"
+SESSION_LOCKDOWN="/usr/local/sbin/oidc-session-lockdown"
+# OIDC session probe used by 'create' before it touches any account (see
+# session-account/oidc-session-verify): called by the root script itself, so it
+# needs NO sudoers rule of its own.
+SESSION_VERIFY="/usr/local/sbin/oidc-session-verify"
 CONFIG_SRC="$SCRIPT_DIR/config"
 CONFIG_FILE="/etc/oidc-login/oidc-login.conf"
 CONFIG_LOADER_SH="/etc/oidc-login/oidc-config.sh"
 CONFIG_LOADER_PY="/etc/oidc-login/oidc_config.py"
 ACCOUNTS_FILE="/etc/oidc-login/session-accounts"
 SUDOERS_FILE="/etc/sudoers.d/oidc-login"
+# Volatile runtime directory (tmpfs) for the credential grants + its tmpfiles
+# drop-in (mode 0711 root:root at every boot; the per-account subdirectory is
+# created by oidc-session-account).
+RUNTIME_DIR="/run/oidc-login"
+TMPFILES_RUNTIME="/usr/lib/tmpfiles.d/oidc-login.conf"
 SSO_SRC="$SCRIPT_DIR/sso-cookie"
 SSO_HELPER="/usr/local/bin/oidc-sso-cookie"
 SSO_AUTOSTART="/etc/xdg/autostart/oidc-sso-cookie.desktop"
 CLOUD_SRC="$SCRIPT_DIR/cloud-mount"
 CLOUD_HELPER="/usr/local/bin/oidc-cloud-mount"
 CLOUD_AUTOSTART="/etc/xdg/autostart/oidc-cloud-mount.desktop"
+# Login scripts (/etc/autoexec.d) + credential grants (session-helpers/).
+SESSION_HELPERS_SRC="$SCRIPT_DIR/session-helpers"
+AUTOEXEC_DIR="/etc/autoexec.d"
+AUTOEXEC_RUNNER="/usr/local/bin/oidc-autoexec"
+AUTOEXEC_AUTOSTART="/etc/xdg/autostart/oidc-autoexec.desktop"
+CRED_CLIENT="/usr/local/bin/oidc-cred"
+CRED_WORKER="/usr/local/libexec/oidc-cred"
+CRED_GROUP="oidc-session"
+CONFIG_CRED_PY="/etc/oidc-login/oidc_cred.py"
 
 OIDC_LOGIN_SRC="$SCRIPT_DIR/oidc-login/src"
 OIDC_LOGIN_BUILD="$SCRIPT_DIR/oidc-login/build"
@@ -251,12 +270,25 @@ while [[ $# -gt 0 ]]; do
             if [[ -x "$SESSION_ACCOUNT" ]]; then
                 "$SESSION_ACCOUNT" cleanup-all --force || true
             fi
-            rm -f "$SESSION_ACCOUNT" "$SESSION_CLEANUP"
-            # Remove SSO helpers + autostart entries. The spools themselves live in the
-            # session-account homes and vanish along with the accounts
-            # via 'cleanup-all' (above).
+            rm -f "$SESSION_ACCOUNT" "$SESSION_CLEANUP" "$SESSION_LOCKDOWN" "$SESSION_VERIFY"
+            # Remove the tmpfiles drop-in and the volatile runtime directory of
+            # the credential grants (the files inside lived in RAM only).
+            rm -f "$TMPFILES_RUNTIME"
+            rm -rf -- "$RUNTIME_DIR"
+            # Remove SSO helpers + autostart entries. The grants live in the
+            # session-account homes and are removed via 'cleanup-all' (above).
             rm -f "$SSO_HELPER" "$SSO_AUTOSTART"
             rm -f "$CLOUD_HELPER" "$CLOUD_AUTOSTART"
+            # Login-script dispatcher + credential worker + our entries of the
+            # shared directory. /etc/autoexec.d itself stays: it may hold scripts
+            # the admin put there (only removed when it is empty).
+            rm -f "$AUTOEXEC_RUNNER" "$AUTOEXEC_AUTOSTART"
+            rm -f "$CRED_CLIENT" "$CRED_WORKER" "$CONFIG_CRED_PY"
+            rm -f "$AUTOEXEC_DIR/10-oidc-cloud-mount" \
+                  "$AUTOEXEC_DIR/20-oidc-sso-cookie"
+            rmdir --ignore-fail-on-non-empty "$AUTOEXEC_DIR" 2>/dev/null || true
+            getent group "$CRED_GROUP" >/dev/null 2>&1 \
+                && groupdel "$CRED_GROUP" 2>/dev/null || true
             # Suspend block (step 10) FIRST: it reads the marker file
             # /etc/oidc-login/suspend-masked, which is removed just below
             # together with /etc/oidc-login. Undo the mask we set, then drop the
@@ -286,6 +318,46 @@ while [[ $# -gt 0 ]]; do
                 sed -i '/name="inactivity-on-ac"/d;/name="inactivity-on-battery"/d' \
                     /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-power-manager.xml 2>/dev/null || true
             fi
+            # --- One-session-per-boot lockdown (section 11) -----------------
+            # Volatile markers vanish on reboot; remove them now as well.
+            rm -f /run/hm-session-used /run/nologin 2>/dev/null || true
+            rm -f /etc/systemd/logind.conf.d/60-oidc-no-vts.conf 2>/dev/null || true
+            rmdir --ignore-fail-on-non-empty /etc/systemd/logind.conf.d 2>/dev/null || true
+            # pam_nologin lines WE inserted (marked with our comment; a
+            # pre-existing pam_nologin of the distro is left untouched).
+            for _pamn in /etc/pam.d/sddm /etc/pam.d/sddm-autologin /etc/pam.d/login /etc/pam.d/sshd; do
+                [[ -f "$_pamn" ]] || continue
+                sed -i '/# oidc-login one-session-per-boot/d' "$_pamn" 2>/dev/null || true
+            done
+            # KDE kiosk: drop only our four values, keep other keys/groups.
+            if [[ -f /etc/xdg/kdeglobals ]]; then
+                sed -i -E '/^[[:space:]]*(logout|action\/logout|action\/switch_user|action\/start_new_session)[[:space:]]*=[[:space:]]*false[[:space:]]*$/d' \
+                    /etc/xdg/kdeglobals 2>/dev/null || true
+            fi
+            # GNOME dconf lockdown.
+            rm -f /etc/dconf/db/local.d/00-oidc-lockdown 2>/dev/null || true
+            rm -f /etc/dconf/db/local.d/locks/oidc-lockdown 2>/dev/null || true
+            rmdir --ignore-fail-on-non-empty /etc/dconf/db/local.d/locks 2>/dev/null || true
+            if command -v dconf >/dev/null 2>&1; then
+                dconf update 2>/dev/null || true
+            fi
+            # XFCE logout dialog: remove our Show* properties system-wide and
+            # from every existing profile.
+            if [[ -f /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml ]]; then
+                sed -i '/name="ShowSwitchUser"/d;/name="ShowSuspend"/d;/name="ShowHibernate"/d;/name="ShowHybridSleep"/d' \
+                    /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml 2>/dev/null || true
+            fi
+            while IFS=: read -r _uname _x _uid _rest; do
+                [[ -n "${_uid:-}" ]] || continue
+                [[ "$_uid" -ge 1000 ]] 2>/dev/null || continue
+                _home="$(getent passwd "$_uname" 2>/dev/null | cut -d: -f6)"
+                [[ -n "$_home" && -d "$_home" ]] || continue
+                _pm="$_home/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml"
+                [[ -f "$_pm" ]] || continue
+                sed -i '/name="ShowSwitchUser"/d;/name="ShowSuspend"/d;/name="ShowHibernate"/d;/name="ShowHybridSleep"/d' \
+                    "$_pm" 2>/dev/null || true
+            done < <(getent passwd 2>/dev/null)
+            unset _pamn _uname _x _uid _rest _home _pm 2>/dev/null || true
             # NOTE: systemd-logind is deliberately NOT restarted here: that
             # kills live greeter/session PAM sessions, and SDDM then creates a
             # new display (X server + VT) for every killed greeter.
@@ -475,7 +547,7 @@ if [[ "$CLOUD_SYMLINK_OFF" -eq 1 ]]; then
         printf 'OIDC_CLOUD_SYMLINK=false\n' >> "$CONFIG_FILE"
     fi
     echo "    ~/Cloud-Storage symlink disabled - $CLOUD_SYMLINK_WHY"
-    echo "      the network drive itself is still mounted; a leftover symlink is removed by this installer"
+    echo "      the network drive itself is still mounted; a leftover symlink is removed at login by the mount helper"
     echo "      re-enable with OIDC_CLOUD_SYMLINK=true in $CONFIG_FILE"
 else
     echo "    Directory handler: ${_cloud_dir_handler:-unknown} - ~/Cloud-Storage symlink stays enabled."
@@ -785,6 +857,12 @@ echo "==> Installing session-account helpers ..."
 install -d /usr/local/sbin
 install -m 755 "$SESSION_SRC/oidc-session-account" "$SESSION_ACCOUNT"
 install -m 755 "$SESSION_SRC/oidc-session-cleanup" "$SESSION_CLEANUP"
+install -m 755 "$SESSION_SRC/oidc-session-lockdown" "$SESSION_LOCKDOWN"
+# Session probe for 'create': proves the caller's OIDC session against the HM
+# login server (same status-code check as check-and-grant.py) BEFORE any
+# account is created or updated. Invoked by oidc-session-account itself (root),
+# never through sudo - so it needs no sudoers entry and sddm cannot call it.
+install -m 755 "$SESSION_SRC/oidc-session-verify" "$SESSION_VERIFY"
 install -d /etc/oidc-login
 # Central config was already freshly written from the template to
 # /etc/oidc-login/oidc-login.conf before section 3c (overwritten).
@@ -795,9 +873,27 @@ chmod 0600 "$ACCOUNTS_FILE"
 # Print the version: on the target machine it is immediately verifiable which
 # state is installed.
 echo "    installed: $("$SESSION_ACCOUNT" version 2>/dev/null || echo 'unknown')"
+# Volatile runtime directory for the credential grants. /run is a tmpfs, so the
+# LRZ password never reaches a persistent filesystem; oidc-session-account
+# creates the per-account subdirectory (0700, root:root) at login and oidc-cred
+# is the only reader. This drop-in only guarantees the mode of the base
+# directory after every boot: 0711 means "searchable, not listable".
+install -d "$(dirname "$TMPFILES_RUNTIME")"
+cat > "$TMPFILES_RUNTIME" <<'EOF'
+# Generated by install.sh (maya-hm / HM login): volatile runtime directory.
+# The per-account subdirectory (/run/oidc-login/grants/<account>, 0700,
+# root:root) and the 0600 grants below it are created by oidc-session-account
+# at login and read by oidc-cred on request of the login scripts. Nothing in
+# /run survives a restart, so no secret copy stays on disk.
+d /run/oidc-login 0711 root root -
+EOF
+echo "    volatile runtime dir: $TMPFILES_RUNTIME (/run/oidc-login, tmpfs)"
+# Create it right away (the next boot would do it as well), so the mode is
+# already correct for the first HM login after this installation.
+systemd-tmpfiles --create "$TMPFILES_RUNTIME" >/dev/null 2>&1 || true
 
 # --- 6b. Firefox SSO helper ---------------
-# Takes the SSO cookie spooled during the HM login into the user Firefox
+# Takes the SSO cookies captured during the HM login into the user Firefox
 # at session start, so HM pages are reachable on the desktop
 # without another 2FA.
 # The helper is a Python 3 script; without python3 autostart would
@@ -807,23 +903,13 @@ if ! command -v python3 >/dev/null 2>&1; then
     echo "         Please install python3; the HM login itself is unaffected" >&2
     echo "         (only the cookie handover to Firefox)." >&2
 fi
-# The spool lives in the session-account home (.cache/oidc-login/sso-cookies/):
+# The cookies arrive through oidc-cred from the root-owned grant:
 # 'oidc-session-account create' writes it, this helper takes it over at
 # session start into the user Firefox.
 echo "==> Installing Firefox SSO helper ..."
 install -m 755 "$SSO_SRC/oidc-sso-cookie" "$SSO_HELPER"
-cat > "$SSO_AUTOSTART" <<EOF
-[Desktop Entry]
-Type=Application
-Name=HM SSO cookie for Firefox
-Comment=Takes the HM login SSO cookie into Firefox (no repeated 2FA)
-Exec=$SSO_HELPER
-Terminal=false
-NoDisplay=true
-X-GNOME-Autostart-enabled=true
-EOF
-chmod 644 "$SSO_AUTOSTART"
-echo "    installed: $SSO_HELPER + $SSO_AUTOSTART"
+# Started by the dispatcher (section 6f) - no own autostart entry any more.
+echo "    installed: $SSO_HELPER"
 
 # --- 6e. LRZ network drive (session helper, runs as user) ----------------
 # Mounts the LRZ cloud storage (WebDAV https://webdisk.ads.mwn.de/hcwebdav
@@ -909,56 +995,133 @@ else
 fi
 unset CLOUD_MISSING _p 2>/dev/null || true
 echo "==> Installing LRZ network-drive helper ..."
-CLOUD_LINK_NAME="$(sed -n 's/^[[:space:]]*OIDC_CLOUD_LINK=//p' \
-    "$CONFIG_FILE" 2>/dev/null | tail -1)"
-CLOUD_LINK_NAME="${CLOUD_LINK_NAME:-Cloud-Storage}"
-CLOUD_SYMLINK_ENABLED="$(sed -n 's/^[[:space:]]*OIDC_CLOUD_SYMLINK=//p' \
-    "$CONFIG_FILE" 2>/dev/null | tail -1)"
-CLOUD_SYMLINK_ENABLED="${CLOUD_SYMLINK_ENABLED,,}"
-CLOUD_SYMLINK_ENABLED="${CLOUD_SYMLINK_ENABLED:-true}"
-# Migration: remove the old ~/Cloud-Storage symlink into /run/user/$UID/gvfs when
-# the symlink is switched off.
-# A real file/dir of that name is never touched, and install.sh --uninstall
-# does not touch user homes.
-if [[ -n "$CLOUD_LINK_NAME" && "$CLOUD_SYMLINK_ENABLED" != "true" ]]; then
-    _cloud_link_gone=0
-    while IFS=: read -r _uname _x _uid _x2; do
-        [[ -n "${_uid:-}" && "$_uid" -ge 1000 && "$_uid" -lt 60000 ]] || continue
-        _home="$(getent passwd "$_uname" 2>/dev/null | cut -d: -f6)"
-        [[ -n "${_home:-}" && -d "$_home" ]] || continue
-        _link="$_home/$CLOUD_LINK_NAME"
-        [[ -L "$_link" ]] || continue
-        _target="$(readlink "$_link" 2>/dev/null || true)"
-        case "$_target" in
-            */.gvfs/*|*/run/user/*/gvfs/*)
-                rm -f -- "$_link" && _cloud_link_gone=$((_cloud_link_gone + 1)) ;;
-        esac
-    done < <(getent passwd 2>/dev/null)
-    [[ "$_cloud_link_gone" -gt 0 ]] \
-        && echo "    removed $_cloud_link_gone old ~/$CLOUD_LINK_NAME symlink(s) (no home folder on this system)"
-fi
 install -m 755 "$CLOUD_SRC/oidc-cloud-mount" "$CLOUD_HELPER"
-cat > "$CLOUD_AUTOSTART" <<EOF
-[Desktop Entry]
-Type=Application
-Name=Connect LRZ network drive
-Comment=Mounts the LRZ cloud storage (WebDAV) as a network drive (session keeps running without mount)
-Exec=$CLOUD_HELPER
-Terminal=false
-NoDisplay=true
-X-GNOME-Autostart-enabled=true
-EOF
-chmod 644 "$CLOUD_AUTOSTART"
-echo "    installed: $CLOUD_HELPER + $CLOUD_AUTOSTART"
+# Started by the dispatcher (section 6f) - no own autostart entry any more.
+echo "    installed: $CLOUD_HELPER"
+
+# --- 6f. Login-script dispatcher + credential worker (/etc/autoexec.d) ------
+# Every root-owned executable in /etc/autoexec.d runs once per graphical
+# session (oidc-autoexec, parallel, per-script timeout, output to
+# ~/.cache/oidc-login/logs/). Credentials are NOT exported: a script asks
+# /usr/local/bin/oidc-cred, which re-executes /usr/local/libexec/oidc-cred as
+# root through `sudo -n` (single sudoers rule for the oidc-session group).
+# The worker is the only reader of /run/oidc-login/grants and enforces
+# OIDC_CRED_CONSUMES_CLOUD / _SSO.
+echo "==> Installing login-script support (/etc/autoexec.d, oidc-cred) ..."
+install -d /usr/local/bin /usr/local/libexec
+install -m 755 "$SESSION_HELPERS_SRC/oidc-cred" "$CRED_CLIENT"
+# 0700: the worker is a root-only program; only sudo may start it.
+install -m 700 "$SESSION_HELPERS_SRC/oidc-cred" "$CRED_WORKER"
+install -m 644 "$CONFIG_SRC/oidc_cred.py" "$CONFIG_CRED_PY"
+install -m 755 "$SESSION_HELPERS_SRC/oidc-autoexec" "$AUTOEXEC_RUNNER"
+install -m 644 "$SESSION_HELPERS_SRC/oidc-autoexec.desktop" "$AUTOEXEC_AUTOSTART"
+# run-parts style directory: root-owned and not writable - that is the trust
+# anchor of oidc-cred (a script may read credentials only if it lives here).
+install -d -m 755 -o root -g root "$AUTOEXEC_DIR"
+for _entry in 10-oidc-cloud-mount 20-oidc-sso-cookie; do
+    install -m 755 -o root -g root "$SESSION_HELPERS_SRC/$_entry" \
+        "$AUTOEXEC_DIR/$_entry"
+done
+unset _entry
+# The two per-helper autostart entries are replaced by the dispatcher; leaving
+# them installed would run every helper twice (double mount, double import).
+rm -f "$SSO_AUTOSTART" "$CLOUD_AUTOSTART"
+# Group for the sudoers rule below (no other rights). The name comes from the
+# central config so installer and helper cannot drift apart.
+_cred_group_cfg="$(sed -n 's/^[[:space:]]*OIDC_CRED_GROUP[[:space:]]*=//p' \
+    "$CONFIG_FILE" 2>/dev/null | tail -1 | tr -d '\r')"
+CRED_GROUP="${_cred_group_cfg:-$CRED_GROUP}"
+unset _cred_group_cfg
+if ! getent group "$CRED_GROUP" >/dev/null 2>&1; then
+    groupadd "$CRED_GROUP" || die "could not create group $CRED_GROUP."
+fi
+# Existing tracked accounts join the group immediately (they only pick it up at
+# their next login otherwise).
+if [[ -x "$SESSION_ACCOUNT" ]]; then
+    "$SESSION_ACCOUNT" apply-profile >/dev/null 2>&1 || true
+fi
+echo "    installed: $CRED_CLIENT + $CRED_WORKER (group $CRED_GROUP)"
+echo "    login scripts: $AUTOEXEC_DIR (dispatcher $AUTOEXEC_RUNNER)"
+
+# The configured consumer counts must match the scripts that declare a secret:
+# a wrong number fails silently at login (the helpers are fail-soft), so refuse
+# to install it. A script declares its needs in its header comment:
+#     # oidc-cred: cloud-storage,sso-cookies
+cred_declares() {
+    sed -n 's/^#[[:space:]]*oidc-cred:[[:space:]]*//p' "$1" 2>/dev/null \
+        | tr ',' '\n' | tr -d ' \t' | grep -v '^$' || true
+}
+cred_declared_count() {
+    local n=0 f
+    for f in "$AUTOEXEC_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        if cred_declares "$f" | grep -qx "$1"; then n=$((n + 1)); fi
+    done
+    printf '%s' "$n"
+}
+cred_config_value() {
+    sed -n "s/^[[:space:]]*$1[[:space:]]*=//p" "$CONFIG_FILE" 2>/dev/null \
+        | tail -1 | tr -d '\r'
+}
+for _pair in "cloud-storage:OIDC_CRED_CONSUMES_CLOUD" \
+             "sso-cookies:OIDC_CRED_CONSUMES_SSO"; do
+    _secret="${_pair%%:*}"
+    _key="${_pair##*:}"
+    _declared="$(cred_declared_count "$_secret")"
+    _configured="$(cred_config_value "$_key")"
+    [[ -n "$_configured" ]] || _configured=1
+    if [[ "$_declared" != "$_configured" ]]; then
+        die "$_key=$_configured, but $_declared script(s) in $AUTOEXEC_DIR declare '$_secret'. Set $_key=$_declared in $CONFIG_FILE (the copy comes from $CONFIG_SRC/oidc-login.conf) and re-run."
+    fi
+    echo "    $_secret: $_declared consumer(s) allowed ($_key)"
+done
+unset _pair _secret _key _declared _configured
 
 # --- 7. sudoers rules for greeter user 'sddm' ------------------------------------
 echo "==> sudoers rules ($SUDOERS_FILE) ..."
+# The `Defaults!$CRED_WORKER !requiretty` line is only understood by the classic
+# C sudo. Ubuntu 24.10+ and Debian ship sudo-rs (the Rust reimplementation),
+# which dropped the requiretty option entirely: writing such a line makes the
+# WHOLE sudoers file fail to parse ("unknown setting"). sudo-rs already has no
+# tty requirement (that is exactly what requiretty guards against), so the line
+# is only needed - and valid - on the classic sudo.
+# Rather than guessing from `sudo`'s version string, probe the actual validator
+# this script uses: if `visudo -c -f` rejects a minimal file containing
+# "Defaults !requiretty", this sudo cannot parse the option and the line must be
+# left out. Probing is robust against any sudo implementation/version and always
+# matches the very tool that validates $SUDOERS_FILE below.
+_oidc_probe_sudoers="$(mktemp /tmp/oidc-sudoers-probe.XXXXXX 2>/dev/null \
+    || printf '/tmp/oidc-sudoers-probe.%s' "$RANDOM")"
+printf 'Defaults !requiretty\n' > "$_oidc_probe_sudoers"
+_oidc_requiretty_supported=0
+if visudo -c -f "$_oidc_probe_sudoers" >/dev/null 2>&1; then
+    _oidc_requiretty_supported=1
+fi
+rm -f "$_oidc_probe_sudoers"
+unset _oidc_probe_sudoers
 cat > "$SUDOERS_FILE" <<EOF
 # oidc-login / HM login – generated by install.sh
 # Allows the greeter user sddm exclusively these two commands without password.
-sddm ALL=(ALL) NOPASSWD: $SESSION_ACCOUNT
+# 'create' is the ONLY subcommand the greeter needs (cleanup runs as root from
+# Xsetup, the PAM logout hook and install.sh), so the rule is limited to it:
+# delete-user / cleanup-all / purge-state / apply-profile / cred-status stay
+# root-only. 'create' itself verifies the OIDC session before it writes
+# anything (OIDC_VERIFY_SESSION, see session-account/oidc-session-verify).
+sddm ALL=(ALL) NOPASSWD: $SESSION_ACCOUNT create
 sddm ALL=(ALL) NOPASSWD: /opt/oidc-login/check-and-grant.py
+# Credential worker for the login scripts in $AUTOEXEC_DIR: members of
+# $CRED_GROUP may run exactly this one program (never a shell, no SETENV), and
+# it is the only reader of the root-owned credential grants. !requiretty: the
+# helper runs from the graphical session autostart, which has no terminal.
+%$CRED_GROUP ALL=(root) NOPASSWD: $CRED_WORKER
 EOF
+# Skip the requiretty relaxation when this sudo cannot parse the option (e.g. sudo-rs).
+if [[ "$_oidc_requiretty_supported" -eq 1 ]]; then
+    cat >> "$SUDOERS_FILE" <<EOF
+Defaults!$CRED_WORKER !requiretty
+EOF
+fi
+unset _oidc_requiretty_supported
 chmod 440 "$SUDOERS_FILE"
 visudo -c -f "$SUDOERS_FILE" >/dev/null 2>&1 || die "sudoers file invalid: $SUDOERS_FILE"
 
@@ -1082,7 +1245,6 @@ chmod 755 "$SLEEP_HOOK"
 #      logind's reply "GDBus.Error:...AccessDenied: Permission denied" is then
 #      shown by the desktop as an error window. (c)+(d) remove that trigger.
 SUSPEND_MARKER="/etc/oidc-login/suspend-masked"
-SUSPEND_UNIT_DIR="/etc/systemd/system"
 LOGIND_DROPIN_DIR="/etc/systemd/logind.conf.d"
 LOGIND_DROPIN="$LOGIND_DROPIN_DIR/60-oidc-no-suspend.conf"
 XFCE_PM_DIR="/etc/xdg/xfce4/xfconf/xfce-perchannel-xml"
@@ -1148,14 +1310,6 @@ if [[ "$_oidc_block_suspend" -eq 1 ]]; then
     #     (An empty no-op target was tried as well, but logind then stays in a
     #     fake "sleeping" state and refuses further requests with "There's
     #     already a shutdown or sleep operation in progress" - worse.)
-    #     Migration: an intermediate version wrote no-op unit files here.
-    install -d "$SUSPEND_UNIT_DIR"
-    for _t in "${SLEEP_TARGETS[@]}"; do
-        _f="$SUSPEND_UNIT_DIR/$_t"
-        if [[ -f "$_f" ]] && grep -q 'oidc-login' "$_f" 2>/dev/null; then
-            rm -f "$_f"
-        fi
-    done
     : > "$SUSPEND_MARKER"
     for _t in "${SLEEP_TARGETS[@]}"; do
         # NOTE: static targets also succeed with 'is-enabled --quiet', so the
@@ -1274,6 +1428,102 @@ unset _oidc_suspend_mode _oidc_block_suspend _virt _t _f _state _name _val \
       _sid _uid _user _rest _stype _bus _disp _changed _prop _pval \
       _uname _x _home _pm 2>/dev/null || true
 
+# --- 11. One-session-per-boot lockdown -------------------------------------
+# After an HM admin session the machine counts as compromised: no further
+# login before a restart (see config/oidc-login.conf section 9). The PAM
+# open/close logic itself lives in oidc-session-cleanup (section 8); here we
+# arm its prerequisites, disable extra VTs and remove the desktop's own
+# Log Out / Switch User entries where the DE allows it.
+_oidc_cfg() {
+    local _v
+    _v="$(sed -n -e "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONFIG_FILE" 2>/dev/null | tail -n 1 | tr -d '\r')"
+    case "$_v" in
+        \"*\") _v="${_v#\"}"; _v="${_v%\"}" ;;
+        \'*\') _v="${_v#\'}"; _v="${_v%\'}" ;;
+    esac
+    printf '%s' "$_v"
+}
+_oidc_truthy() {
+    case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on) return 0 ;;
+    esac
+    return 1
+}
+
+_oidc_one_session="$(_oidc_cfg OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT)"
+_oidc_no_vts="$(_oidc_cfg OIDC_LOCKDOWN_NO_VTS)"
+
+# 11a. pam_nologin must be active in the SDDM/login/SSH stacks, otherwise
+# /run/nologin (written by the open_session hook) would not block anything.
+# NEVER in sddm-greeter: the greeter's own session must stay possible.
+_oidc_pam_ensure_nologin() {
+    local _f="$1" _tmp
+    [[ -f "$_f" ]] || return 0
+    grep -Eq '^[[:space:]]*[A-Za-z_-]+[[:space:]].*pam_nologin\.so' "$_f" && return 0
+    _tmp="$(mktemp)"
+    awk '
+        BEGIN { done = 0 }
+        !done && ($1 == "auth" || $1 == "@include") {
+            print "auth\t\trequisite\tpam_nologin.so\t# oidc-login one-session-per-boot"
+            done = 1
+        }
+        { print }
+    ' "$_f" > "$_tmp"
+    cat "$_tmp" > "$_f"
+    rm -f "$_tmp"
+}
+if _oidc_truthy "$_oidc_one_session"; then
+    echo "==> One-session-per-boot: arming pam_nologin ..."
+    for _pam in /etc/pam.d/sddm /etc/pam.d/sddm-autologin /etc/pam.d/login /etc/pam.d/sshd; do
+        _oidc_pam_ensure_nologin "$_pam"
+    done
+    # The lock is armed per login by oidc-session-cleanup and ONLY for accounts
+    # that really have sudo (OIDC_SESSION_SUDO=true). Without admin rights the
+    # markers must not exist: a leftover from an older script version or from an
+    # earlier configuration would lock the greeter for good, although a log off
+    # is supposed to return to a usable greeter (OIDC_LOGOFF_ACTION=none).
+    case "$(printf '%s' "$(_oidc_cfg OIDC_SESSION_SUDO)" | tr '[:upper:]' '[:lower:]')" in
+        0|false|no|off|disabled|none|-)
+            if [[ -e /run/hm-session-used || -e /run/nologin ]]; then
+                rm -f /run/hm-session-used /run/nologin 2>/dev/null || true
+                echo "    sudo disabled for the session account: stale /run markers removed"
+                echo "    (the greeter stays usable after a log off)."
+            fi
+            ;;
+    esac
+else
+    echo "==> One-session-per-boot lock disabled (OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT=false)."
+fi
+
+# 11b. No additional virtual consoles (no second text login via Ctrl+Alt+F2..).
+LOGIND_VT_DROPIN="/etc/systemd/logind.conf.d/60-oidc-no-vts.conf"
+if _oidc_truthy "$_oidc_no_vts"; then
+    install -d "$(dirname "$LOGIND_VT_DROPIN")"
+    cat > "$LOGIND_VT_DROPIN" <<'EOF'
+# Generated by install.sh (maya-hm / HM login): one-session-per-boot.
+# No additional virtual consoles (Ctrl+Alt+F2..F6), so no second text login
+# can be opened beside the graphical session. Applies after the next restart
+# (logind is deliberately not restarted: that would kill live PAM sessions).
+[Login]
+NAutoVTs=0
+ReserveVT=0
+EOF
+    echo "    VT lockdown: $LOGIND_VT_DROPIN (NAutoVTs=0, ReserveVT=0)"
+else
+    rm -f "$LOGIND_VT_DROPIN"
+fi
+
+# 11c. Desktop menu lockdown is applied PER HM ACCOUNT by
+#      /usr/local/sbin/oidc-session-lockdown (called from
+#      oidc-session-account create). It writes only into that account's home,
+#      so normal local users keep their normal Log Out menu on KDE/GNOME/XFCE.
+unset _oidc_one_session _oidc_no_vts _pam 2>/dev/null || true
+unset -f _oidc_cfg _oidc_truthy _oidc_pam_ensure_nologin 2>/dev/null || true
+
+
+
+
+
 echo
 echo "Done. The '$THEME_NAME' theme appears on the next SDDM start."
 echo
@@ -1288,6 +1538,28 @@ fi
 if [[ "$DISTRO_DPKG" -eq 1 ]]; then
     echo "  - Debian 13 / Ubuntu 25.10+/26.04, black login display (SDDM 0.21): the systemd drop-in"
     echo "    '$SDDM_DROPIN' waits for GPU/DRM init (LP #2152106)."
+fi
+if grep -Eq '^[[:space:]]*OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT[[:space:]]*=[[:space:]]*(true|1|yes|on)' "$CONFIG_FILE" 2>/dev/null; then
+    _act="$(sed -n -e 's/^[[:space:]]*OIDC_LOGOFF_ACTION[[:space:]]*=[[:space:]]*//p' "$CONFIG_FILE" 2>/dev/null | tail -n 1)"
+    _sudo="$(sed -n -e 's/^[[:space:]]*OIDC_SESSION_SUDO[[:space:]]*=[[:space:]]*//p' "$CONFIG_FILE" 2>/dev/null | tail -n 1 | tr -d '\r')"
+    case "$_sudo" in
+        \"*\") _sudo="${_sudo#\"}"; _sudo="${_sudo%\"}" ;;
+        \'*\') _sudo="${_sudo#\'}"; _sudo="${_sudo%\'}" ;;
+    esac
+    echo "  - One-session-per-boot lock ACTIVE for HM admin accounts only: after"
+    echo "    such a login no other user can log in before a restart; the HM log off"
+    echo "    runs OIDC_LOGOFF_ACTION=${_act:-reboot}. Normal local users are unaffected."
+    echo "    Disable with OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT=false in $CONFIG_FILE."
+    # The lock presupposes admin rights: without sudo the open_session markers
+    # stay unarmed, so a log off returns to a normal, usable greeter.
+    case "$(printf '%s' "${_sudo:-}" | tr '[:upper:]' '[:lower:]')" in
+        0|false|no|off|disabled|none|-)
+            echo "    NOTE: OIDC_SESSION_SUDO=${_sudo:-unset} - the session account has NO admin"
+            echo "    rights, so the /run markers are NOT armed: after a log off the greeter stays"
+            echo "    usable and the same user can sign in again (no restart required)."
+            ;;
+    esac
+    unset _act _sudo
 fi
 echo "    Further diagnosis: journalctl -u sddm -b | grep -i -E 'greeter|tty|error'"
 echo "  - SDDM is now the active display manager; after the next reboot the"

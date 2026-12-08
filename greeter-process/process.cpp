@@ -104,7 +104,7 @@ bool Process::start()
         m_process->setWorkingDirectory(m_workingDirectory);
 
     // The Chromium/QtWebEngine sandbox does not run in the SDDM greeter context (user sddm,
-    // no user namespace/chrome-sandbox): the zygote dies with SIGTRAP
+    // no user namespace/chrome-sandbox): the sandboxed helper-process launcher dies with SIGTRAP
     // (exit code 5 in the theme). So the sandbox flags are set for the child
     // process - fixed value on purpose: an ambient QTWEBENGINE_CHROMIUM_FLAGS
     // is deliberately overwritten (the theme passes no browser flags).

@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
 # oidc-session-account
 #
-# Managing temporary session accounts for the HM login at the SDDM greeter.
-# A session account is a local user account with sudo rights matching the
-# HM credentials. It is created on successful OIDC login and
-# deleted on normal logout (PAM close_session) and at every greeter start
-# (Xsetup cleanup; persistent accounts survive unless --force) -
-# see oidc-session-cleanup and install.sh.
+# Managing session accounts for the HM login at the SDDM greeter.
+# A session account is a local user account matching the HM credentials. It is
+# created on successful OIDC login and deleted on normal logout (PAM
+# close_session) and at every greeter start, if configured as temporary (Xsetup cleanup; persistent
+# accounts survive unless --force) - see oidc-session-cleanup and install.sh.
+#
+# Two INDEPENDENT switches (central config, both decided at install time) shape
+# the account; all four combinations are supported:
+#   OIDC_SESSION_TEMPORARY  true  = deleted on logout / greeter start
+#                           false = persistent (re-login reuses the account)
+#   OIDC_SESSION_SUDO       true  = member of the distro admin group (sudo with
+#                                   the account's own password)
+#                           false = no admin group at all (login, SSO cookies
+#                                   and the LRZ mount still work)
+# Example: temporary + no sudo = a throw-away unprivileged desktop account.
 #
 # This script runs exclusively as root via a tight sudoers rule:
 #   sddm ALL=(ALL) NOPASSWD: /usr/local/sbin/oidc-session-account
@@ -17,20 +26,27 @@
 #                               2. number of SSO cookies, then per cookie
 #                                  "base64(name)<TAB>base64(value)<TAB>host<TAB>path<TAB>expiry<TAB>secure<TAB>httponly"
 #                             and creates or updates the session account.
-#                             The SSO cookies are additionally stored as files in
-#                             <account-home>/.cache/oidc-login/sso-cookies/
-#                             (0600, owned by the account); the
-#                             autostart helper sso-cookie/oidc-sso-cookie
-#                             picks them up at session start into the user's Firefox
-#                             so HM pages are reachable without another 2FA.
-#                             Additionally the cloud-storage spool is written to
-#                             <home>/.cache/oidc-login/cloud-storage (0600,
-#                             user_b64/lrz_user/pass_b64); the
-#                             autostart helper cloud-mount/oidc-cloud-mount
-#                             uses it at session start to mount the
-#                             LRZ network drive (webdisk.ads.mwn.de/hcwebdav
-#                             as ADS\<id>, fail-soft: without a mount
-#                             the session continues unchanged).
+#                             The SSO cookies and the LRZ password are stored
+#                             as root-owned GRANTS below
+#                             /run/oidc-login/grants/<account>/ (0700 root:root,
+#                             files 0600 root:root; tmpfs). The session account
+#                             cannot read them: the login scripts in
+#                             /etc/autoexec.d ask oidc-cred for them
+#                             (session-helpers/oidc-cred), which also enforces
+#                             OIDC_CRED_CONSUMES_CLOUD / _SSO.
+#                             Fail-soft: without a grant/mount the session
+#                             continues unchanged; a new HM login is required
+#                             for a new mount (same refresh rule as the cookies).
+#                             BEFORE anything is created, updated or tracked the
+#                             caller has to prove a successful HM login: the RP
+#                             session cookie from stdin is checked against the
+#                             HM login server - the same status-code probe as
+#                             check-and-grant.py (200 = logged in, 302/303 =
+#                             not logged in, 500 = invalid session). The
+#                             caller is the greeter user sddm (root through a
+#                             NOPASSWD sudoers rule), so its data is NOT trusted
+#                             by itself. A failed check writes nothing.
+#                             Switch: OIDC_VERIFY_SESSION=false (rollback).
 #   delete-user <user>        deletes ONLY tracked session accounts (manual:
 #                             always deletes, even if persistent).
 #   delete-user-auto <user>   automatic deletion (logout hook): keeps persistent
@@ -41,6 +57,17 @@
 #                             --force also deletes those (install.sh --uninstall).
 #                             Any other option is rejected with a usage error
 #                             (a typo must never silently keep accounts).
+#   purge-state <user>        removes the session state (root-owned grants) of
+#                             ONE tracked account plus the "already ran this
+#                             boot" stamp of the login-script dispatcher; called
+#                             by the logout hook so persistent accounts do not
+#                             keep credentials after the session.
+#   cred-status <user>        prints max/claims/remaining of the grants of ONE
+#                             account (metadata only, never a value).
+#   apply-profile             re-applies OIDC_SESSION_SUDO and the credential
+#                             group to every tracked account, so flipping a
+#                             switch also affects persistent accounts that are
+#                             not logged in again.
 #
 # Robustness: the HM login must not fail on stale leftovers
 # (otherwise "ERROR: username 'x' already exists" on every attempt).
@@ -56,6 +83,12 @@
 #     is really gone. Otherwise it is kept (takeover on the
 #     next login).
 #
+# Exit codes: 0 ok, 1 root required, 2 usage, 3 missing/bad stdin credentials,
+#             4 one-session-per-boot lock active, 10 no free account name,
+#             12 useradd failed, 13 chpasswd failed,
+#             14 OIDC session missing/invalid - nothing was written,
+#             15 OIDC session not verifiable (server/network) - nothing was
+#                written (fail closed, see OIDC_VERIFY_SESSION).
 
 set -euo pipefail
 
@@ -94,32 +127,36 @@ fi
 unset _oidc_conf_file _line _k _v
 
 ACCOUNTS_FILE="$OIDC_ACCOUNTS_FILE"
-# Spool directory for the Firefox SSO export (sso-cookie/oidc-sso-cookie):
-# stored in the account home under .cache/oidc-login/sso-cookies/ (0700,
-# owned by the account), inside one file per cookie (filename = sha256 of
-# name+host, content name/host/path/expiry/secure/httponly/value_b64, 0600).
-# Multiple cookies are needed: the RP cookie (mod_auth_openidc_session,
-# login.cs.hm.edu) alone only covers exactly that service - the
-# IdP cookies (shibboleth/__Host-JSESSIONID/__Host-shib_idp_session,
-# sso.hm.edu) suppress the credential prompt on ALL HM services.
-# Reasons for the home store instead of a global directory:
-#   * the home is created anyway when the account is made (useradd -m) and is
-#     deleted on logout/reboot via 'userdel -r' along with the cookie - so
-#     no spool can be left behind;
-#   * no global drop point and no SELinux special case (on Fedora
-#     /var/lib carries var_t, which a user process may otherwise not read).
-# Subpath in the account home: the DIRECTORY "sso-cookies/" with one file
-# per cookie.
-SSO_SPOOL_REL="$OIDC_SSO_SPOOL_REL"
-# Cloud-storage spool for the LRZ network drive (cloud-mount/oidc-cloud-mount):
-# stored in the account home under .cache/oidc-login/cloud-storage (0600,
-# owned by the account): user_b64/lrz_user/pass_b64. The LRZ name is
-# "hm-<HM original name>" with the SAME password (e.g. tester -> hm-tester).
-# The helper mounts davs://webdisk.ads.mwn.de/hcwebdav as
-# ADS\<lrz_user> via Gio/GVFS; fail-soft: without spool/server/password there is simply
-# no network drive, the session continues unchanged. The spool is
-# deleted automatically with 'userdel -r' (like the SSO spool).
-CLOUD_SPOOL_REL="$OIDC_CLOUD_SPOOL_REL"
+# Per-user desktop menu lockdown helper (called after account creation, so the
+# menu removal applies to HM accounts only - normal users are untouched).
+SESSION_LOCKDOWN_BIN="${OIDC_SESSION_LOCKDOWN:-/usr/local/sbin/oidc-session-lockdown}"
+# --- Credential grants (session-helpers/oidc-cred) ---------------------------
+# The LRZ password and the SSO cookies are written to a root-owned directory
+# (<grants>/<account>, 0700 root:root, files 0600) that the session account can
+# NOT read. The login scripts in /etc/autoexec.d ask oidc-cred for them, which
+# also enforces OIDC_CRED_CONSUMES_CLOUD / _SSO and deletes a secret once its
+# last consumer reported it as used. /run is a tmpfs, so no secret ever reaches
+# a persistent filesystem.
+CRED_GRANTS_DIR="${OIDC_CRED_GRANTS_DIR:-/run/oidc-login/grants}"
+CRED_CLIENT="${OIDC_CRED_BIN:-/usr/local/bin/oidc-cred}"
+
+# --- Session verification (defence in depth) --------------------------------
+# 'create' runs as root on behalf of the greeter user sddm (NOPASSWD sudoers
+# rule), so its stdin data must not be trusted by itself. Before ANY account is
+# created, updated or tracked, the captured RP cookie is checked against the HM
+# login server:
+#   200     = logged in                  -> continue
+#   302/303 = not logged in, 500 = invalid session -> abort (fail closed)
+# The request is made by oidc-session-verify: the cookie goes through
+# stdin, never argv, so it stays out of 'ps'. A missing/broken configuration or
+# an unreachable server never creates an account (exit 15).
+VERIFY_ENABLED="${OIDC_VERIFY_SESSION:-true}"
+VERIFY_URL="${OIDC_VERIFY_URL:-}"
+VERIFY_TIMEOUT="${OIDC_VERIFY_TIMEOUT:-10}"
+VERIFY_BIN="${OIDC_VERIFY_BIN:-/usr/local/sbin/oidc-session-verify}"
+RP_COOKIE="${OIDC_RP_COOKIE:-}"
+
+
 # Full URL wins; otherwise it is derived from host + path (both from config).
 if [[ -n "$OIDC_CLOUD_URL" ]]; then
     CLOUD_URL="$OIDC_CLOUD_URL"
@@ -132,11 +169,24 @@ ACCOUNT_COMMENT="$OIDC_ACCOUNT_COMMENT"
 SESSION_SUFFIX="$OIDC_SESSION_SUFFIX"
 # Account lifetime (strict true/false): true = temporary (auto-delete on
 # logout / greeter start), false = persistent (survives both; re-login reuses
-# the same account and only refreshes password + spools). Only the manual
+# the same account and only refreshes password + grants). Only the manual
 # 'delete-user' and 'cleanup-all --force' remove a persistent account.
 SESSION_TEMPORARY="${OIDC_SESSION_TEMPORARY:-true}"
 session_is_persistent() {
     [[ "$SESSION_TEMPORARY" == "false" ]]
+}
+# sudo rights of the session account (independent of the lifetime above):
+# true = member of the distro admin group, false = no admin group at all.
+# False values switch sudo off; anything else (including an unset key)
+# keeps the historical behaviour (sudo). A persistent account that was created
+# while sudo was enabled loses the membership on its next login (takeover) and
+# immediately through 'apply-profile'.
+SESSION_SUDO="${OIDC_SESSION_SUDO:-true}"
+session_has_sudo() {
+    case "$(printf '%s' "$SESSION_SUDO" | tr '[:upper:]' '[:lower:]')" in
+        0|false|no|off|disabled|none|-) return 1 ;;
+    esac
+    return 0
 }
 
 require_root() {
@@ -196,108 +246,137 @@ is_our_account() {
     return 1
 }
 
-# Admin group per distro: Fedora/RHEL = wheel, Debian/Ubuntu = sudo.
-# Uses whichever group actually exists on the system.
-ensure_admin_group() {
-    local u="$1" admin_group=""
-    if getent group wheel >/dev/null 2>&1; then
-        admin_group="wheel"
-    elif getent group sudo >/dev/null 2>&1; then
-        admin_group="sudo"
-    fi
-    if [[ -z "$admin_group" ]]; then
+# Admin groups that grant sudo on this system, one per line:
+# Fedora/RHEL = wheel, Debian/Ubuntu = sudo (normally only one exists).
+admin_groups() {
+    getent group wheel >/dev/null 2>&1 && printf '%s\n' wheel
+    getent group sudo  >/dev/null 2>&1 && printf '%s\n' sudo
+    return 0
+}
+
+# Grants or removes the sudo rights of a session account according to
+# OIDC_SESSION_SUDO (independent of the account lifetime):
+#   true  -> add the account to the admin group (sudo with its own password)
+#   false -> make sure it is NOT in any admin group. A persistent account that
+#            was created while sudo was enabled therefore loses the membership
+#            at its next login (takeover) and immediately via 'apply-profile'.
+# Other supplementary groups are never touched.
+# Fail-soft: a missing admin group or a locked /etc/group must never break the
+# login - worst case the membership simply stays as it is.
+apply_sudo_rights() {
+    local u="$1" g groups rest
+    if session_has_sudo; then
+        # First existing admin group wins (normally only one is present).
+        groups="$(admin_groups)"
+        g="${groups%%$'\n'*}"
+        [[ -n "$g" ]] || return 0
+        if ! id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx "$g"; then
+            usermod -aG "$g" "$u" >/dev/null 2>&1 || true
+        fi
         return 0
     fi
-    if ! id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx "$admin_group"; then
-        usermod -aG "$admin_group" "$u" >/dev/null 2>&1 || true
+    # No sudo: drop every admin-group membership the account may still have.
+    while IFS= read -r g; do
+        [[ -n "$g" ]] || continue
+        id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx "$g" || continue
+        # gpasswd ships with shadow-utils (Fedora/RHEL) and with the passwd
+        # package (Debian/Ubuntu). Fallback: rewrite the supplementary group
+        # list without the admin group (usermod -G REPLACES all of them).
+        if ! gpasswd -d "$u" "$g" >/dev/null 2>&1; then
+            rest="$(id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -vx "$g" | paste -sd, -)"
+            usermod -G "$rest" "$u" >/dev/null 2>&1 || true
+        fi
+    done < <(admin_groups)
+    return 0
+}
+
+# Membership in the credential group (install.sh creates it and adds the one
+# sudoers rule for /usr/local/libexec/oidc-cred). Independent of
+# OIDC_SESSION_SUDO: an account without sudo still needs the LRZ password and
+# the SSO cookies for the login scripts in /etc/autoexec.d.
+# Fail-soft: a missing group or a locked /etc/group must never break the login.
+CRED_GROUP="${OIDC_CRED_GROUP:-oidc-session}"
+apply_cred_group() {
+    local u="$1"
+    getent group "$CRED_GROUP" >/dev/null 2>&1 || return 0
+    if ! id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx "$CRED_GROUP"; then
+        usermod -aG "$CRED_GROUP" "$u" >/dev/null 2>&1 || true
     fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Session verification (see the header and OIDC_VERIFY_SESSION)
+# ---------------------------------------------------------------------------
+
+# true/false switch; anything false-ish disables the check (rollback only).
+verify_enabled() {
+    case "$(printf '%s' "$VERIFY_ENABLED" | tr '[:upper:]' '[:lower:]')" in
+        0|false|no|off|disabled|none|-) return 1 ;;
+    esac
+    return 0
+}
+
+# Base64 VALUE of the RP cookie from the parsed stdin payload (the last
+# occurrence wins - buffer leftovers must not survive, same rule as the greeter
+# in sddm-theme/Main.qml). Returns 1 when the caller transmitted no such cookie.
+find_rp_cookie_value() {
+    local i name
+    (( ${#c_names[@]} > 0 )) || return 1
+    for (( i=${#c_names[@]}-1; i>=0; i-- )); do
+        name="$(printf '%s' "${c_names[$i]}" | base64 -d 2>/dev/null || true)"
+        [[ "$name" == "$RP_COOKIE" ]] || continue
+        printf '%s' "${c_values[$i]}"
+        return 0
+    done
+    return 1
+}
+
+# Asks the HM login server whether this cookie still is a valid session.
+# GET the protected page WITHOUT following
+# redirects and judge ONLY the status code. Arguments: the base64 cookie value.
+# Returns 0 = valid (200), 1 = invalid session, 2 = not verifiable (network),
+# 3 = not configured / probe missing - the caller fails closed in every case
+# but 0.
+verify_session_cookie() {
+    local value_b64="$1" value="" out="" rc=0
+    value="$(printf '%s' "$value_b64" | base64 -d 2>/dev/null || true)"
+    if [[ -z "$value" ]]; then
+        echo "FEHLER: OIDC-Sitzungs-Cookie ist leer" >&2
+        return 1
+    fi
+    if [[ -z "$VERIFY_URL" || -z "$RP_COOKIE" ]]; then
+        echo "FEHLER: OIDC_VERIFY_URL/OIDC_RP_COOKIE nicht konfiguriert" >&2
+        return 3
+    fi
+    if [[ ! -x "$VERIFY_BIN" ]]; then
+        echo "FEHLER: $VERIFY_BIN fehlt - 'sudo ./install.sh' neu ausführen" >&2
+        return 3
+    fi
+    # The cookie value goes through stdin, never argv (ps-visible).
+    out="$(printf '%s\n' "$value" \
+        | OIDC_VERIFY_URL="$VERIFY_URL" \
+          OIDC_RP_COOKIE="$RP_COOKIE" \
+          OIDC_VERIFY_TIMEOUT="$VERIFY_TIMEOUT" \
+          "$VERIFY_BIN" 2>/dev/null)" || rc=$?
+    case "$rc" in
+        0)  return 0 ;;
+        2)  echo "FEHLER: OIDC-Sitzung ungültig (HTTP ${out##* })" >&2
+            return 1 ;;
+        3)  echo "FEHLER: Prüfung nicht eingerichtet (HTTP ${out##* })" >&2
+            return 3 ;;
+        *)  echo "FEHLER: OIDC-Sitzung nicht prüfbar (HTTP ${out##* }, $VERIFY_URL)" >&2
+            return 2 ;;
+    esac
 }
 
 # Home directory of an account (fallback /home/<account> if getent returns no
-# entry - then no home exists either and there is no spool).
+# entry - then there is no home directory either).
 account_home() {
     local h
     h="$(getent passwd "$1" 2>/dev/null | cut -d: -f6)"
     [[ -n "$h" ]] || h="/home/$1"
     printf '%s' "$h"
-}
-
-# Path of the account's SSO spool DIRECTORY (without existence check).
-sso_spool_path() {
-    printf '%s/%s' "$(account_home "$1")" "$SSO_SPOOL_REL"
-}
-
-# Filename in the spool directory: stable per cookie (the same cookie
-# overwrites itself), but without the cookie name in plain text.
-sso_spool_name() {
-    printf '%s\x00%s' "$1" "$2" | sha256sum 2>/dev/null | cut -d' ' -f1
-}
-
-write_sso_spool() {
-    # Writes ONE SSO cookie as a file into the spool directory.
-    # Arguments: account name_b64 value_b64 host path expiry secure httponly.
-    # Without a cookie value: no spool (silent success).
-    local konto="$1" name_b64="$2" value_b64="$3" host="$4" path="$5"
-    local expiry="$6" secure="$7" httponly="$8"
-    [[ -n "$value_b64" ]] || return 0
-    local name
-    name="$(printf '%s' "$name_b64" | base64 -d 2>/dev/null || true)"
-    [[ -n "$name" ]] || return 0
-    # Empty host: no spool - a cookie without a domain would never be
-    # sent by Firefox. (The greeter always sets the cookie domain; hostname -f
-    # would be wrong here, that is the local machine name, not the HM domain.)
-    [[ -n "$host" ]] || return 0
-    # Prepare the host. Firefox stores domain cookies WITH a leading dot,
-    # host-only cookies WITHOUT - Qt/QNetworkCookie does not reveal which one
-    # it is. Therefore:
-    #   * hostnames (login.cs.hm.edu, sso.hm.edu) get the dot,
-    #   * IP literals NEVER (a dot does not match any host there),
-    #   * __Host prefixed cookies NEVER (that prefix requires host-only).
-    # The helper (sso-cookie/oidc-sso-cookie, normalize_host) applies the same
-    # rule - both places must stay identical.
-    if [[ "$host" == *:* || "$host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || "$name" == __Host-* ]]; then
-        host="${host#.}"
-    elif [[ "$host" != .* ]]; then
-        host=".$host"
-    fi
-    [[ -n "$path" ]] || path="/"
-    [[ "$expiry" =~ ^[0-9]+$ ]] || expiry=0
-    [[ "$secure" == 1 ]] || secure=0
-    [[ "$httponly" == 1 ]] || httponly=0
-    local dir fname tmp
-    dir="$(sso_spool_path "$konto")"
-    fname="$(sso_spool_name "$name" "$host")"
-    [[ -n "$fname" ]] || return 0
-    # Symlink guard: root writes here - a symlink created by the user
-    # would redirect the write. Better no spool at all then.
-    if [[ -L "$dir" ]]; then
-        return 0        # symlink where root should write: no spool at all
-    fi
-    mkdir -p "$dir" 2>/dev/null || return 0
-    chmod 0700 "$dir" 2>/dev/null || true
-    # Also set the intermediate directory (.cache/oidc-login) to 0700: root
-    # creates it with umask 022 (0755); the spool should only be
-    # reachable through its owner.
-    chmod 0700 "$(dirname "$dir")" 2>/dev/null || true
-    # The directory belongs to the account so that the autostart helper (runs as
-    # the user) may read the spool. '.cache' may have just been
-    # created - hand it over as well then.
-    chown -- "$konto:$konto" "$dir" "$(dirname "$dir")" 2>/dev/null \
-        || chown -- "$konto:$konto" "$dir" 2>/dev/null || true
-    tmp="$(mktemp "$dir/.sso-cookie.XXXXXX" 2>/dev/null)" || return 0
-    {
-        printf 'name=%s\n' "$name"
-        printf 'host=%s\n' "$host"
-        printf 'path=%s\n' "$path"
-        printf 'expiry=%s\n' "$expiry"
-        printf 'secure=%s\n' "$secure"
-        printf 'httponly=%s\n' "$httponly"
-        printf 'value_b64=%s\n' "$value_b64"
-    } >"$tmp"
-    chmod 0600 "$tmp"
-    chown -- "$konto:$konto" "$tmp" 2>/dev/null \
-        || chown -- "$konto" "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$dir/$fname"
 }
 
 # LRZ name from the HM id: "hm-<id>", same password.
@@ -319,32 +398,35 @@ map_lrz_user() {
     fi
 }
 
-# Path of an account's cloud-storage spool FILE (without existence check).
-cloud_spool_path() {
-    printf '%s/%s' "$(account_home "$1")" "$CLOUD_SPOOL_REL"
+# --- Credential grants (session-helpers/oidc-cred) ---------------------------
+# Directory of one account: <grants>/<account>. Root-owned 0700, so the account
+# itself can neither list it nor read a secret; only oidc-cred (root) does.
+cred_account_dir() {
+    printf '%s/%s' "$CRED_GRANTS_DIR" "$1"
 }
 
-write_cloud_spool() {
-    # Writes user_b64/lrz_user/pass_b64 for the mount helper.
-    # Arguments: account user_b64 pass_b64. Fail-soft: on error only a warning,
-    # the login continues without a network drive.
-    local konto="$1" user_b64="$2" pass_b64="$3"
+# Create the grants base directory with the right owner/mode (idempotent).
+cred_base_ready() {
+    mkdir -p "$CRED_GRANTS_DIR" 2>/dev/null || return 1
+    chmod 0700 "$CRED_GRANTS_DIR" 2>/dev/null || true
+    chown root:root "$CRED_GRANTS_DIR" 2>/dev/null || true
+    return 0
+}
+
+# Write the LRZ credential grant (user_b64/lrz_user/pass_b64).
+# Arguments: account user_b64 pass_b64.
+# Fail-soft: on error only the login continues without a network drive.
+write_cloud_grant() {
+    local konto="$1" user_b64="$2" pass_b64="$3" raw lrz dir tmp
     [[ -n "$pass_b64" ]] || return 0
-    local raw lrz path dir tmp
     raw="$(printf '%s' "$user_b64" | base64 -d 2>/dev/null || true)"
     [[ -n "$raw" ]] || return 0
     lrz="$(map_lrz_user "$raw")"
-    path="$(cloud_spool_path "$konto")"
-    dir="$(dirname "$path")"
-    if [[ -L "$dir" || -L "$path" ]]; then
-        return 0        # symlink where root should write: no cloud spool
-    fi
+    dir="$(cred_account_dir "$konto")"
+    cred_base_ready || return 0
     mkdir -p "$dir" 2>/dev/null || return 0
     chmod 0700 "$dir" 2>/dev/null || true
-    # Intermediate directory (.cache/oidc-login) also 0700 (root umask!).
-    chmod 0700 "$(dirname "$dir")" 2>/dev/null || true
-    chown -- "$konto:$konto" "$dir" "$(dirname "$dir")" 2>/dev/null \
-        || chown -- "$konto:$konto" "$dir" 2>/dev/null || true
+    chown root:root "$dir" 2>/dev/null || true
     tmp="$(mktemp "$dir/.cloud-storage.XXXXXX" 2>/dev/null)" || return 0
     {
         printf 'user_b64=%s\n' "$user_b64"
@@ -352,28 +434,52 @@ write_cloud_spool() {
         printf 'pass_b64=%s\n' "$pass_b64"
     } >"$tmp"
     chmod 0600 "$tmp"
-    chown -- "$konto:$konto" "$tmp" 2>/dev/null \
-        || chown -- "$konto" "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$path"
+    chown root:root "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$dir/cloud-storage"
 }
 
-remove_cloud_spool() {
-    # Remove the account's cloud spool (logout/boot); missing is fine.
-    local p
-    p="$(cloud_spool_path "$1")"
-    if [[ -e "$p" ]]; then
-        rm -f "$p" || true
+# Write the SSO cookie grant: the create stdin protocol (one tab-separated line
+# per cookie: name_b64 value_b64 host path expiry secure httponly) is read from
+# stdin and stored atomically. Arguments: account. No cookies = no file.
+write_sso_grants() {
+    local konto="$1" dir tmp
+    dir="$(cred_account_dir "$konto")"
+    cred_base_ready || { cat >/dev/null; return 0; }
+    mkdir -p "$dir" 2>/dev/null || { cat >/dev/null; return 0; }
+    chmod 0700 "$dir" 2>/dev/null || true
+    chown root:root "$dir" 2>/dev/null || true
+    tmp="$(mktemp "$dir/.sso-cookies.XXXXXX" 2>/dev/null)" || { cat >/dev/null; return 0; }
+    if ! cat >"$tmp"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    if [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        return 0
+    fi
+    chmod 0600 "$tmp"
+    chown root:root "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$dir/sso-cookies"
+}
+
+# Remove the grant directory of one account (logout/boot/purge/delete).
+remove_grants() {
+    local d
+    [[ -n "${1:-}" ]] || return 0
+    d="$(cred_account_dir "$1")"
+    if [[ -d "$d" ]]; then
+        rm -rf -- "$d" || true
     fi
     return 0
 }
 
-remove_sso_spool() {
-    # Remove the account's spool directory (logout/boot); missing is fine.
-    local p
-    p="$(sso_spool_path "$1")"
-    if [[ -e "$p" ]]; then
-        rm -rf "$p" || true
-    fi
+# Drop the "already ran this boot" stamp of the login-script dispatcher, so a
+# re-login in the same boot runs /etc/autoexec.d again with the new grants.
+reset_autostart_stamp() {
+    local home
+    home="$(account_home "${1:-}")"
+    [[ -n "$home" && -d "$home" ]] || return 0
+    rm -f -- "$home/.cache/oidc-login/autostart.stamp" 2>/dev/null || true
     return 0
 }
 
@@ -383,7 +489,7 @@ remove_sso_spool() {
 #
 # Mode $2: 'manual' always deletes; 'auto' (logout hook / greeter-start
 # cleanup) keeps persistent accounts (OIDC_SESSION_TEMPORARY=false), which are
-# reused on re-login (same name, refreshed password + cookie spools).
+# reused on re-login (same name, refreshed password + cookie grants).
 #
 # NOTE on running processes: 'userdel -r' refuses ("user ... is
 # currently used by process ...") while processes of the account still run.
@@ -402,8 +508,7 @@ delete_user() {
     if ! id "$u" >/dev/null 2>&1; then
         # Account is already gone -> only clean up the tracking entry.
         untrack_user "$u"
-        remove_sso_spool "$u" || true
-        remove_cloud_spool "$u" || true
+        remove_grants "$u" || true
         return 0
     fi
     if ! is_tracked "$u"; then
@@ -485,14 +590,28 @@ delete_user() {
         return 1        # still there: keep the tracking entry (takeover)
     fi
     untrack_user "$u"
-    remove_sso_spool "$u" || true
-    remove_cloud_spool "$u" || true
+    remove_grants "$u" || true
+    reset_autostart_stamp "$u" || true
     return 0
 }
 
 case "${1:-}" in
     create)
         require_root
+        # One-session-per-boot: PAM open_session writes /run/hm-session-used when
+        # a session was opened this boot (volatile, gone on restart). Once it
+        # exists, no further admin account may be created - otherwise the
+        # greeter could mint a second one after the first session ended.
+        _oidc_lock="${OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT:-}"
+        case "${_oidc_lock,,}" in
+            1|true|yes|on)
+                if [[ -e /run/hm-session-used ]]; then
+                    echo "OIDC_ACCOUNT_ERROR: Sitzung wurde bereits genutzt - Neustart erforderlich" >&2
+                    exit 4
+                fi
+                ;;
+        esac
+        unset _oidc_lock
         # stdin protocol (multi-line, see mainwindow.cpp):
         #   line 1: "base64(user)<TAB>base64(pass)"
         #   line 2: number of SSO cookies (decimal; "0" = none)
@@ -534,6 +653,32 @@ case "${1:-}" in
         [[ -n "$user" ]] || { echo "FEHLER: leerer Benutzername" >&2; exit 3; }
         [[ -n "$pass" ]] || { echo "FEHLER: leeres Passwort" >&2; exit 3; }
 
+        # SECURITY: the greeter user sddm may run THIS subcommand as root
+        # (NOPASSWD sudoers rule), so everything above is caller-controlled.
+        # Before an account is created, updated or tracked, the caller has to
+        # prove a successful HM login by presenting the RP session cookie.
+        # Nothing has been written up to this point: a failed check leaves
+        # passwd/group, the tracking file and the grants untouched.
+        if verify_enabled; then
+            if ! rp_b64="$(find_rp_cookie_value)"; then
+                echo "OIDC_ACCOUNT_ERROR: kein OIDC-Sitzungs-Cookie übergeben - Anmeldung abgebrochen" >&2
+                exit 14
+            fi
+            _oidc_verify_rc=0
+            verify_session_cookie "$rp_b64" || _oidc_verify_rc=$?
+            case "$_oidc_verify_rc" in
+                0) ;;
+                1) echo "OIDC_ACCOUNT_ERROR: OIDC-Sitzung ungültig - bitte erneut anmelden" >&2
+                   exit 14 ;;
+                2) echo "OIDC_ACCOUNT_ERROR: OIDC-Sitzung nicht prüfbar (Server/Netz) - keine Anmeldung" >&2
+                   exit 15 ;;
+                *) echo "OIDC_ACCOUNT_ERROR: OIDC-Sitzungs-Prüfung nicht eingerichtet - 'sudo ./install.sh' neu ausführen" >&2
+                   exit 15 ;;
+            esac
+            unset _oidc_verify_rc
+        fi
+        unset rp_b64
+
         base="$(sanitize_user "$user")"
 
         # Walk through candidates in this order: <name>, <name><suffix>,
@@ -563,7 +708,8 @@ case "${1:-}" in
                 if is_our_account "$cand"; then
                     norm="$cand"
                     track_user "$norm"
-                    ensure_admin_group "$norm"
+                    apply_sudo_rights "$norm"
+                    apply_cred_group "$norm"
                     break
                 fi
                 continue        # foreign account: try the next candidate
@@ -578,7 +724,8 @@ case "${1:-}" in
                 # (instead of being newly created with a suffix) and would return
                 # an empty OIDC_ACCOUNT on the next create.
                 track_user "$norm"
-                ensure_admin_group "$norm"
+                apply_sudo_rights "$norm"
+                apply_cred_group "$norm"
                 break
             fi
             if [[ "$err_out" == *"xist"* ]]; then
@@ -595,17 +742,25 @@ case "${1:-}" in
         if ! printf '%s:%s\n' "$norm" "$pass" | chpasswd >/dev/null 2>&1; then
             exit 13             # password could not be set
         fi
-        # Spool SSO cookies for the Firefox import (one file per cookie;
-        # without cookies this is a silent no-op).
-        for (( i=0; i<${#c_names[@]}; i++ )); do
-            write_sso_spool "$norm" "${c_names[$i]}" "${c_values[$i]}" \
-                "${c_hosts[$i]}" "${c_paths[$i]}" "${c_exp[$i]}" \
-                "${c_sec[$i]}" "${c_http[$i]}" || true
-        done
-        # Cloud-storage spool for the LRZ network drive (LRZ name from the
-        # ORIGINAL login, not from the possibly suffixed account name).
-        # Fail-soft: on error the login simply continues without a mount.
-        write_cloud_spool "$norm" "$user_b64" "$pass_b64" || true
+        # Session state for the desktop: root-owned grants, readable only
+        # through oidc-cred, which also enforces OIDC_CRED_CONSUMES_*.
+        # Leftovers of an earlier login (persistent account) are removed first,
+        # so the consumer counters start at zero.
+        remove_grants "$norm" || true
+        {
+            for (( i=0; i<${#c_names[@]}; i++ )); do
+                printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                    "${c_names[$i]}" "${c_values[$i]}" "${c_hosts[$i]}" \
+                    "${c_paths[$i]}" "${c_exp[$i]}" "${c_sec[$i]}" \
+                    "${c_http[$i]}"
+            done
+        } | write_sso_grants "$norm" || true
+        write_cloud_grant "$norm" "$user_b64" "$pass_b64" || true
+        # Per-user desktop menu lockdown for THIS HM account only (fail-soft:
+        # a missing desktop/tool must never block the login).
+        if [[ -x "$SESSION_LOCKDOWN_BIN" ]]; then
+            "$SESSION_LOCKDOWN_BIN" "$norm" >/dev/null 2>&1 || true
+        fi
         echo "OIDC_ACCOUNT: $norm"
         ;;
 
@@ -623,7 +778,7 @@ case "${1:-}" in
         fi
         # delete_user() removes its own entry - but only if the
         # account was really deleted. Therefore the file is NOT blindly
-        # emptied at the end anymore: an undeletable account (running processes,
+        # emptied at the end: an undeletable account (running processes,
         # SELinux) stays tracked and is taken over on the next login,
         # instead of being rejected as "already exists and is not a session account".
         #
@@ -635,7 +790,7 @@ case "${1:-}" in
         #                        manual admin): deletes persistent accounts
         #                        (OIDC_SESSION_TEMPORARY=false) too.
         # An explicit option is validated strictly: a mistyped flag (e.g.
-        # '--froce' instead of '--force') must NOT silently fall through to
+        # '--froce' instead of '--force') must not silently fall through to
         # the safe default 'auto' and keep the persistent accounts the admin
         # wanted to purge - it aborts with a usage error instead.
         _mode="auto"
@@ -667,8 +822,57 @@ case "${1:-}" in
         delete_user "$2" auto
         ;;
 
+    apply-profile)
+        # Re-apply OIDC_SESSION_SUDO and the credential group to every tracked
+        # account, so flipping a switch in the config also affects persistent
+        # accounts that are not logged in again (see the header).
+        require_root
+        if [[ -f "$ACCOUNTS_FILE" ]]; then
+            while IFS= read -r _u; do
+                [[ -n "$_u" ]] || continue
+                id "$_u" >/dev/null 2>&1 || continue
+                apply_sudo_rights "$_u"
+                apply_cred_group "$_u"
+            done < <(sort -u "$ACCOUNTS_FILE")
+            unset _u
+        fi
+        ;;
+
+    cred-status)
+        # Print the grant/claim state of ONE account (metadata only, never a
+        # secret value). Needs the root worker, so this runs as root here.
+        require_root
+        [[ -n "${2:-}" ]] || { echo "usage: $(basename "$0") cred-status <user>" >&2; exit 2; }
+        if [[ ! -x "$CRED_CLIENT" ]]; then
+            echo "oidc-cred not installed: $CRED_CLIENT" >&2
+            exit 1
+        fi
+        "$CRED_CLIENT" status --account "$2"
+        ;;
+
+    version)
+        echo "oidc-session-account 1.0"
+        ;;
+
+    purge-state)
+        # Internal: remove the session state of ONE tracked account (its
+        # root-owned grants). Called from the PAM logout hook also for persistent
+        # accounts, where the account itself survives: without this a leftover
+        # grant from a crashed session would stay behind.
+        # Only tracked accounts are touched - a foreign account is never altered.
+        require_root
+        [[ -n "${2:-}" ]] || { echo "usage: $(basename "$0") purge-state <user>" >&2; exit 2; }
+        if is_tracked "$2"; then
+            # Root-owned grants of the session (cloud-storage, sso-cookies,
+            # .claims) and the dispatcher stamp, so a re-login in the same boot
+            # runs /etc/autoexec.d again with freshly minted credentials.
+            remove_grants "$2" || true
+            reset_autostart_stamp "$2" || true
+        fi
+        ;;
+
     *)
-        echo "usage: $(basename "$0") {create | delete-user <user> | delete-user-auto <user> | cleanup-all [--force]}" >&2
+        echo "usage: $(basename "$0") {create | delete-user <user> | delete-user-auto <user> | purge-state <user> | cred-status <user> | apply-profile | cleanup-all [--force] | version}" >&2
         exit 2
         ;;
 esac

@@ -1,7 +1,26 @@
 #!/bin/sh
 # oidc-session-cleanup
 #
-# pam_exec wrapper: deletes the temporary session account on logout.
+# pam_exec wrapper for the SDDM PAM services:
+#   open_session  -> "one session per boot" lock: mark the system as used in
+#                    the volatile /run filesystem and write /run/nologin so
+#                    pam_nologin blocks any further non-root login until the
+#                    next restart (see OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT).
+#                    Armed ONLY for accounts that actually have sudo
+#                    (OIDC_SESSION_SUDO): the lock's premise is "the session
+#                    had admin rights, the boot is compromised". An account
+#                    without admin rights does not compromise the boot, and
+#                    with OIDC_LOGOFF_ACTION=none the user logs off straight
+#                    back into the greeter - without this gate the greeter (and
+#                    pam_nologin) would block every further login.
+#                    close_session (the OIDC_LOGOFF_ACTION reboot/poweroff) is
+#                    NOT gated: it still ends the boot cycle if configured.
+#   close_session -> delete the temporary session account AND run
+#                    OIDC_LOGOFF_ACTION (reboot/poweroff), guarded so a
+#                    user-initiated Shut Down/Restart is never overridden.
+#                    Additionally the session state of the account is purged
+#                    (its root-owned grants): a persistent account survives the
+#                    logout on purpose, its session state does not.
 # Called from the SDDM PAM services (install.sh registers the
 # hook in /etc/pam.d/sddm AND /etc/pam.d/sddm-autologin - depending on
 # which service SDDM used to open the session):
@@ -12,13 +31,22 @@
 # - not on lock-screen unlocks (those do not go through
 # the sddm PAM service).
 #
+# The marker is created only in open_session (never during account creation):
+# otherwise pam_nologin would block the FIRST user (the automatic SDDM login
+# after the HM login runs after oidc-session-account create).
+#
+# SECURITY BOUNDARY: this is operating safety, not protection against a
+# malicious local root. A user with full sudo can delete /run/hm-session-used
+# and /run/nologin or edit PAM and bypass the lock; real isolation between two
+# users needs an out-of-OS reset (VM/hypervisor, WoL/management reboot).
+#
 # Silent by design: no log file, stdout/stderr discarded so logout
 # is never blocked. State check: /etc/oidc-login/session-accounts
 # + 'id <user>' (gone = success).
 
 # --- Central config -----------------------------------------------------------
 # oidc-login.conf is the SINGLE source of truth: no default values are
-# hard-coded here. Precedence is env > file, exactly like the other helpers.
+# hard-coded here. Precedence is env > file.
 # The file is only PARSED (flat KEY=VALUE), never sourced/eval'd - it is
 # root-readable data, and running as root we do not execute it.
 OIDC_CONF_FILE="${OIDC_CONFIG:-/etc/oidc-login/oidc-login.conf}"
@@ -44,11 +72,113 @@ conf_value() {
 
 ACCOUNTS_FILE="$(conf_value OIDC_ACCOUNTS_FILE)"
 SESSION_ACCOUNT_BIN="$(conf_value OIDC_SESSION_ACCOUNT)"
+LOCKDOWN="$(conf_value OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT)"
+LOGOFF_ACTION="$(conf_value OIDC_LOGOFF_ACTION)"
+SESSION_SUDO="$(conf_value OIDC_SESSION_SUDO)"
 
-if [ "$PAM_TYPE" = "close_session" ] && [ -n "$PAM_USER" ] && [ "$PAM_USER" != "root" ]; then
-    if grep -qx "$PAM_USER" "$ACCOUNTS_FILE" 2>/dev/null; then
-        "$SESSION_ACCOUNT_BIN" delete-user-auto "$PAM_USER" >/dev/null 2>&1 || true
+# Volatile state: /run is a tmpfs, so both files vanish on the next restart -
+# exactly the "no other login before a restart" semantics.
+MARKER="/run/hm-session-used"
+NOLOGIN="/run/nologin"
+NOLOGIN_MSG="System wurde bereits genutzt. Bitte neu starten."
+
+# Truthy parser for the flat config (true/1/yes/on, case-insensitive).
+is_true() {
+    case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on) return 0 ;;
+    esac
+    return 1
+}
+
+# Does the session account get admin rights? Same rule as
+# oidc-session-account: only an explicit false value removes sudo, an
+# unset/empty key keeps the historical behaviour (sudo) - so a half-configured
+# file leaves the one-session-per-boot lock ARMED (fail closed).
+session_has_sudo() {
+    case "$(printf '%s' "${SESSION_SUDO:-}" | tr '[:upper:]' '[:lower:]')" in
+        0|false|no|off|disabled|none|-) return 1 ;;
+    esac
+    return 0
+}
+
+# open_session: mark the boot as used and arm pam_nologin.
+# ONLY for HM session accounts (tracked in $ACCOUNTS_FILE) - a normal local
+# user (e.g. 'devbox') must keep the normal logout/login behaviour. Skipped for
+# root and for the greeter's own 'sddm' session (the greeter uses the
+# sddm-greeter PAM service; its session must never lock the machine).
+mark_session_used() {
+    is_true "$LOCKDOWN" || return 0
+    # Only for accounts that really HAVE admin rights (OIDC_SESSION_SUDO=true).
+    # An unprivileged session account cannot escalate, so the boot is not
+    # "compromised" and must stay usable: with OIDC_LOGOFF_ACTION=none the user
+    # logs off straight back into the greeter and has to be able to sign in
+    # again (writer + greeter probe + 'create' all read the same marker).
+    session_has_sudo || return 0
+    if [ "${PAM_SERVICE:-}" = "sddm-greeter" ]; then
+        return 0
     fi
-    exit 0
-fi
+    # One-session-per-boot applies to HM admin accounts only.
+    grep -qx "${PAM_USER:-}" "$ACCOUNTS_FILE" 2>/dev/null || return 0
+    : > "$MARKER" 2>/dev/null || return 0
+    chmod 0644 "$MARKER" 2>/dev/null || true
+    if [ ! -f "$NOLOGIN" ]; then
+        printf '%s\n' "$NOLOGIN_MSG" > "$NOLOGIN" 2>/dev/null || true
+        chmod 0644 "$NOLOGIN" 2>/dev/null || true
+    fi
+}
+
+# close_session: after the account cleanup, end the boot cycle.
+# $1 = "1" only for HM session accounts - the caller decides that BEFORE the
+# cleanup, using the tracking file (normal users log out normally).
+# NOTE: the "is this an HM account" test deliberately does NOT happen here:
+# the caller runs 'delete-user-auto' first, which removes the tracking entry on
+# success - a re-check at this point would always fail and the forced
+# Restart/Power Off would never be issued.
+# NOTE: /run/hm-session-used (the open_session marker) is NOT required here.
+# Using it as an extra gate silently turned the forced logoff into a no-op
+# whenever the open_session hook had not (or could not) set the marker, while
+# the closed session of a tracked HM account already proves this boot was used.
+# The 2 s delay + the target/job check make sure a Shut Down/Restart the user
+# already triggered is not overridden by our reboot.
+run_logoff_action() {
+    [ "${1:-}" = "1" ] || return 0
+    is_true "$LOCKDOWN" || return 0
+    case "$LOGOFF_ACTION" in
+        poweroff|reboot) ;;
+        *) return 0 ;;
+    esac
+    command -v systemctl >/dev/null 2>&1 || return 0
+    sleep 2
+    case "$(systemctl is-system-running 2>/dev/null || true)" in
+        stopping|offline) return 0 ;;
+    esac
+    if systemctl list-jobs --no-legend 2>/dev/null \
+        | grep -Eq '(poweroff|halt|reboot|shutdown)\.target'; then
+        return 0
+    fi
+    systemctl --no-block "$LOGOFF_ACTION" >/dev/null 2>&1 || true
+}
+
+case "${PAM_TYPE:-}" in
+    open_session)
+        if [ -n "${PAM_USER:-}" ] && [ "$PAM_USER" != "root" ] && [ "$PAM_USER" != "sddm" ]; then
+            mark_session_used
+        fi
+        ;;
+    close_session)
+        if [ -n "${PAM_USER:-}" ] && [ "$PAM_USER" != "root" ] && [ "$PAM_USER" != "sddm" ]; then
+            if grep -qx "$PAM_USER" "$ACCOUNTS_FILE" 2>/dev/null; then
+                # HM session account (tracked). Decide this BEFORE the cleanup:
+                # 'delete-user-auto' untracks the account on success, so the
+                # logoff action below must not re-read the tracking file.
+                "$SESSION_ACCOUNT_BIN" delete-user-auto "$PAM_USER" >/dev/null 2>&1 || true
+                # Persistent accounts survive the deletion on purpose, but their
+                # session state must not: remove it explicitly (no-op for a
+                # temporary account, whose state went with the home and /run).
+                "$SESSION_ACCOUNT_BIN" purge-state "$PAM_USER" >/dev/null 2>&1 || true
+                run_logoff_action 1
+            fi
+        fi
+        ;;
+esac
 exit 0

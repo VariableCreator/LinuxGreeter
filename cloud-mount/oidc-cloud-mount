@@ -10,6 +10,12 @@ Invocation as user (autostart): oidc-cloud-mount [--timeout=N] [--wait=N].
 Password only goes via MountOperation to GVFS.
 Env: OIDC_CLOUD_URL / OIDC_CLOUD_TIMEOUT /
 OIDC_CLOUD_LINK / OIDC_CLOUD_WAIT / OIDC_CLOUD_CONNECT_TIMEOUT.
+
+Credential: the LRZ password is not readable for the session account. It is
+written during the HM login as a root-owned grant and handed
+over by a helper when this script runs from
+/etc/autoexec.d. The password exists only in this process's memory and only
+for the duration of the mount.
 """
 import base64
 import os
@@ -17,9 +23,8 @@ import socket
 import sys
 import time
 
-# Central config: /etc/oidc-login/oidc-login.conf (override via OIDC_CONFIG).
-# Module-level values below are DEFAULTS; refresh_config() re-reads env
-# (after load) so tests / config edits always take effect on next call.
+# Central config: /etc/oidc-login/oidc-login.conf.
+# Module-level values below are defaults
 sys.path.insert(0, "/etc/oidc-login")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "config"))
@@ -29,13 +34,21 @@ try:
     _oidc_load_config()
 except Exception:
     pass
+# Credential client (root worker via `sudo -n`). Missing during a partial
+# installation: then there is simply no credential (exit 1, fail-soft).
+try:
+    from oidc_cred import cred_finish as _cred_finish
+    from oidc_cred import cred_get as _cred_get
+except Exception:
+    _cred_get = None
+    _cred_finish = None
 
 
 # Integer value from the central config (env > file); 0 when unset.
 def _int_env(name):
     """Integer value from the central config (env > file); 0 when unset.
 
-    No default is duplicated here on purpose: oidc-login.conf owns the
+    No default is duplicated here: oidc-login.conf owns the
     values, the code only reads them.
     """
     try:
@@ -48,9 +61,7 @@ def _int_env(name):
 def _bool_env(name):
     """Boolean value from the central config (env > file); False when unset.
 
-    Accepted as true: 1, true, yes, on (case-insensitive). Everything else -
-    including an unset value - is False, so a missing key never enables an
-    extra home entry by accident.
+    Accepted as true: 1, true, yes, on (case-insensitive). Everything else is False.
     """
     value = (os.environ.get(name, "") or "").strip().lower()
     return value in ("1", "true", "yes", "on")
@@ -58,7 +69,7 @@ def _bool_env(name):
 
 CLOUD_VERSION = "8"
 # How often the GVFS daemon may ask for credentials before we
-# abort (wrong password -> fail-soft instead of an endless loop).
+# abort (wrong password -> fail-soft).
 MOUNT_MAX_ASKS = 3
 # Poll interval (seconds) between reachability attempts. The total wait
 # comes from OIDC_CLOUD_WAIT/--wait; only this stride is a code constant.
@@ -69,7 +80,6 @@ CLOUD_HOST = ""
 CLOUD_PATH = ""
 CLOUD_URL_DEFAULT = ""
 CLOUD_DOMAIN = ""
-SPOOL_REL = ""
 LINK_DEFAULT = ""
 SYMLINK_DEFAULT = True
 WAIT_TOTAL_DEFAULT = 0
@@ -83,7 +93,7 @@ def refresh_config():
     keeps NO duplicate defaults.
     """
     global CLOUD_HOST, CLOUD_PATH, CLOUD_URL_DEFAULT, CLOUD_DOMAIN
-    global SPOOL_REL, LINK_DEFAULT, SYMLINK_DEFAULT
+    global LINK_DEFAULT, SYMLINK_DEFAULT
     global WAIT_TOTAL_DEFAULT
     try:
         _oidc_load_config()
@@ -94,7 +104,6 @@ def refresh_config():
     CLOUD_URL_DEFAULT = (os.environ.get("OIDC_CLOUD_URL")
                          or ("https://%s%s" % (CLOUD_HOST, CLOUD_PATH)))
     CLOUD_DOMAIN = os.environ.get("OIDC_CLOUD_DOMAIN", "")
-    SPOOL_REL = os.environ.get("OIDC_CLOUD_SPOOL_REL", "").replace("/", os.sep)
     LINK_DEFAULT = os.environ.get("OIDC_CLOUD_LINK", "")
     # Env > file > module default: only override when the key is actually set
     # in the environment (load_config exported it from oidc-login.conf, or a
@@ -107,25 +116,17 @@ def refresh_config():
 
 refresh_config()
 
-# Path of the cloud-storage spool in the home ('' if not configured).
-def spool_path():
-    """Path of the cloud-storage spool in the home ('' if not configured)."""
-    if not SPOOL_REL:
-        return ""
-    return os.path.join(os.path.expanduser("~"), SPOOL_REL)
 
-
-# Read user_b64/pass_b64/lrz_user from the spool file. Return (lrz_user, password).
-def read_spool(path):
-    """Read user_b64/pass_b64/lrz_user. Return (lrz_user, password)."""
+# Parse the cloud-storage grant text (user_b64/lrz_user/pass_b64), as handed
+# over by oidc-cred. Return (lrz_user, password).
+def parse_cloud_credential(text):
+    """Parse user_b64/pass_b64/lrz_user text. Return (lrz_user, password)."""
     data = {}
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.rstrip("\n")
-            if not line or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            data[key.strip()] = value.strip()
+    for line in text.splitlines():
+        if not line or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        data[key.strip()] = value.strip()
     user_b64 = data.get("user_b64", "")
     pass_b64 = data.get("pass_b64", "")
     lrz_user = data.get("lrz_user", "")
@@ -204,11 +205,8 @@ def wait_for_server(host=CLOUD_HOST, port=443, total=WAIT_TOTAL_DEFAULT,
         time.sleep(poll)
         
 # Ask the GIO mount list (gvfsd): is a dav mount on our host currently
-# active? Fail-soft: without gi/daemon simply False (no phantom).
+# active? Fail-soft: without gi/daemon simply False.
 def gio_reports_mount(host=CLOUD_HOST):
-    # Ask the GIO mount list (gvfsd): is a dav mount on our
-    # host mounted - independent of the FUSE directory? True/False.
-    # Fail-soft: without gi/daemon simply False (no phantom).
     try:
         import gi
         gi.require_version("Gio", "2.0")
@@ -233,11 +231,6 @@ def gio_reports_mount(host=CLOUD_HOST):
 # Find the local gvfs path of the mount. Return: (path, mounted).
 # 'mounted' is True ONLY for a REAL dav mount on CLOUD_HOST.
 def gvfs_path_for(url_or_prefix, uid=None):
-    # Find the local gvfs path of the mount. Return: (path, mounted).
-    # 'mounted' is True ONLY for a REAL dav mount on CLOUD_HOST
-    # (FUSE directory OR GIO mount list). Otherwise the
-    # "already mounted" phantom arose: the path string was returned
-    # although no dav mount existed at all, and the symlink pointed nowhere.
     mounted = gio_reports_mount()
     if uid is None:
         try:
@@ -288,11 +281,10 @@ def mount_via_gio(url, username, password, timeout):
     """Mount via Gio+MountOperation. Return: (ok, path|None, error).
 
     IMPORTANT: even with user/password preset, the GVFS daemon asks back
-    via the "ask-password" signal (and possibly "ask-question"). If they
+    via the "ask-password" signal. If they
     are not answered, the mount hangs -> timeout. So we answer them here
     with reply(HANDLED) and supply the credentials again. After
-    MOUNT_MAX_ASKS attempts we abort (wrong password -> fail-soft instead
-    of an endless loop).
+    MOUNT_MAX_ASKS attempts we abort (wrong password -> fail-soft).
     """
     try:
         import gi
@@ -552,32 +544,21 @@ def remove_stale_entries():
     remove_stale_symlink()
 
 
-# Entry point: parse args, wait for network, mount via GVFS, set up home entry.
-def main(argv):
-    if "--help" in argv or "-h" in argv:
-        print("oidc-cloud-mount [--timeout=N] [--wait=N]")
-        print("Map LRZ cloud storage (WebDAV) via Gio/GVFS. Silent: "
-              "exit 2 = no mount, session keeps running.")
-        return 0
-    spool = spool_path()
-
-    if not spool or not os.path.exists(spool):
-        return 1
-    try:
-        lrz_user, password = read_spool(spool)
-    except Exception:
-        return 2
-    if not lrz_user or not password:
-        return 2
-
+# Mount with credentials that are already in memory (grant source).
+# The password is zeroed here; the caller only sees the exit code.
+def mount_with(argv, lrz_user, password):
     existing, t_mounted = gvfs_path_for("")
     if t_mounted and existing:
         ensure_entries(existing)
+        password = "x" * len(password)
+        del password
         return 0
 
     wait = parse_wait(argv)
     if not wait_for_server(total=wait):
         remove_stale_entries()
+        password = "x" * len(password)
+        del password
         return 2
 
     timeout = parse_timeout(argv)
@@ -593,6 +574,35 @@ def main(argv):
         return 2
     ensure_entries(gvfs_path)
     return 0
+
+
+# Credential from the root-owned grant: only oidc-cred can read it (the claim
+# is released again when the mount did not happen, so a failed attempt does not
+# burn one of the allowed consumers).
+def main_from_grants(argv):
+    if _cred_get is None:
+        return 1
+    payload = _cred_get("cloud-storage")
+    if not payload:
+        return 1
+    lrz_user, password = parse_cloud_credential(
+        payload.decode("utf-8", "replace"))
+    if not lrz_user or not password:
+        _cred_finish("cloud-storage", used=False)
+        return 2
+    code = mount_with(argv, lrz_user, password)
+    _cred_finish("cloud-storage", used=(code == 0))
+    return code
+
+
+# Entry point: the grant is root-owned and only oidc-cred can read it.
+def main(argv):
+    if "--help" in argv or "-h" in argv:
+        print("oidc-cloud-mount [--timeout=N] [--wait=N]")
+        print("Map LRZ cloud storage (WebDAV) via Gio/GVFS. Silent: "
+              "exit 2 = no mount, session keeps running.")
+        return 0
+    return main_from_grants(argv)
 
 
 if __name__ == "__main__":

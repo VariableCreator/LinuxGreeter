@@ -6,15 +6,14 @@
 // Goal: write username + password incrementally from the HM login flow into
 // the native CredentialBridge (which survives page/origin changes).
 //
-// ONLY the explicitly named fields of the HM form are used - there is no
-// heuristic guessing:
+// ONLY the explicitly named fields of the HM form are used:
 //    username: name="j_username" id="username" autocomplete="username webauthn"
 //    password: name="j_password" id="password" autocomplete="password webauthn"
 // Every other input is ignored, which by itself also protects against later
 // flow steps (2FA/OTP page, passkey page).
 //
 // Dependency: is injected as a single script together with the official
-// qwebchannel.js client from Qt (6.4.2) – qwebchannel.js defines QWebChannel.
+// qwebchannel.js client from Qt – qwebchannel.js defines QWebChannel.
 "use strict";
 
 (function () {
@@ -22,6 +21,47 @@
     var CONNECT_RETRY_MS = 400;
     var bridge = null;
     var connected = false;
+
+    // --- Capture allow-list -------------------------------------------------
+    // The C++ side reduces OIDC_CAPTURE_PATTERNS to bare hostnames and injects
+    // them as oidcAllowedHosts. An EMPTY list keeps the documented kiosk
+    // behaviour (capture on every host); a non-empty list restricts capture to
+    // those hosts and their subdomains. The check runs in this (isolated)
+    // world, so the page cannot lift it.
+    var ALLOWED_HOSTS = (typeof oidcAllowedHosts !== "undefined" &&
+                         oidcAllowedHosts && oidcAllowedHosts.length)
+                        ? oidcAllowedHosts : null;
+
+    // Lower-case, without leading/trailing dots (no regex on purpose: this
+    // block is kept free of escape sequences).
+    function trimDots(value) {
+        var v = String(value || "").toLowerCase();
+        while (v.charAt(0) === ".") v = v.slice(1);
+        while (v.length && v.charAt(v.length - 1) === ".") v = v.slice(0, -1);
+        return v;
+    }
+
+    // Host match on a label boundary: "hm.edu" matches "login.cs.hm.edu" but
+    // never "evilhm.edu".
+    function hostMatches(host, allowed) {
+        if (host === allowed) return true;
+        if (host.length <= allowed.length) return false;
+        return host.charAt(host.length - allowed.length - 1) === "." &&
+               host.slice(-allowed.length) === allowed;
+    }
+
+    function captureAllowedHere() {
+        if (!ALLOWED_HOSTS) return true;            // empty config = all hosts
+        var host = trimDots(location.hostname);
+        for (var i = 0; i < ALLOWED_HOSTS.length; i++) {
+            var allowed = trimDots(ALLOWED_HOSTS[i]);
+            if (allowed && hostMatches(host, allowed)) return true;
+        }
+        return false;
+    }
+
+    // Evaluated per document: every frame checks its own host.
+    var CAPTURE_ENABLED = captureAllowedHere();
 
     // Safely reads an HTML attribute from a field and returns it in lowercase.
     // Missing/non-present attributes or cross-origin accesses yield an empty
@@ -31,7 +71,7 @@
         catch (e) { return ""; }
     }
 
-    // OTP/2FA fields (never adopt as username). The second factor is requested
+    // OTP/2FA fields. The second factor is requested
     // after the username/password page; its value must not overwrite the
     // captured HM credentials.
     function isOtp(f) {
@@ -96,7 +136,7 @@
     // markers are ignored entirely (so the 2FA/OTP and passkey pages cannot
     // overwrite the captured credentials).
     function scan() {
-        if (!bridge) return;
+        if (!bridge || !CAPTURE_ENABLED) return;
 
         var r = collect(document);
         try {
@@ -124,7 +164,7 @@
     // keypress) and writes its value into the bridge right away - but ONLY
     // when it is one of the explicitly named HM fields.
     function feed(el) {
-        if (!el || el.tagName !== "INPUT" || !el.value) return;
+        if (!CAPTURE_ENABLED || !el || el.tagName !== "INPUT" || !el.value) return;
         if (isOtp(el)) return;                    // never adopt a 2FA code
         if (inputType(el) === "password") {
             if (isPassF(el)) bridge.storePassword(el.value);
@@ -162,6 +202,10 @@
         if (!bridge)
             return false;
         connected = true;
+        // Not an allowed host: install nothing at all (no interval, no
+        // listeners) - the bridge is reachable but must stay empty.
+        if (!CAPTURE_ENABLED)
+            return true;
         window.setInterval(scan, SCAN_INTERVAL_MS);
         document.addEventListener("input", onKey, true);
         document.addEventListener("change", onKey, true);

@@ -68,12 +68,16 @@ sudo ./install.sh
 3. copies the theme to `/usr/share/sddm/themes/maya-hm`,
 4. builds `oidc-login` and installs it to `/usr/bin/oidc-login`,
 5. activates the theme via `/etc/sddm.conf.d/99-maya-hm.conf`,
-6. installs `oidc-session-account` and `oidc-session-cleanup` to `/usr/local/sbin`,
+6. installs `oidc-session-account`, `oidc-session-cleanup`, `oidc-session-lockdown`
+   and the `oidc-session-verify` session probe to `/usr/local/sbin`,
 7. creates the sudoers rules for user `sddm`,
 8. adds the PAM logout hook to the SDDM PAM services,
 9. creates the tracking directory `/etc/oidc-login/` and the config,
 10. installs the SSO cookie helper and the LRZ network drive helper,
-11. ensures the Gio/GVFS stack for the network drive.
+11. ensures the Gio/GVFS stack for the network drive,
+12. installs the login-script dispatcher (`/etc/autoexec.d`), the credential
+    worker `oidc-cred` (root-owned grants, enforced consumer count) and the
+    single autostart entry that starts them.
 
 Options: `--qt 5|6` (force Qt variant, e.g. `sudo ./install.sh --qt 6`) and `--uninstall` (removes everything and
 restores the previous display manager).
@@ -111,6 +115,7 @@ Running sessions and not tracked accounts remain untouched.
 | `sddm-theme/`                          | Theme maya-hm  |
 | `greeter-process/`                     | Qt5-/Qt6-QML-Plugin |
 | `session-account/`                     | Root scripts  |
+| `session-helpers/`                     | Login-script dispatcher (`oidc-autoexec`), credential worker (`oidc-cred`) and the `/etc/autoexec.d` entries |
 | `selinux/`                             | SELinux policy for Fedora |
 | `oidc-login/`                          | The browser application          |
 | `cloud-mount/`                         | Helper: maps LRZ Cloud Storage as network drive |
@@ -156,7 +161,10 @@ sequenceDiagram
         O-->>T: Browser terminated
     else Credentials complete
         O->>A: sudo -n oidc-session-account create
-        O->>A: stdin base64(user) TAB base64(pass)
+        O->>A: stdin base64(user) TAB base64(pass) + cookies
+        A->>H: GET OIDC_VERIFY_URL with the RP cookie (no redirects)
+        H-->>A: HTTP 200 = logged in<br/>302/303 = not logged in, 500 = invalid session
+        Note over A: Anything but 200 aborts with exit 14/15<br/>BEFORE useradd/chpasswd - nothing is written
         A->>A: Name free: track, useradd -m (GECOS marker), Admin group, chpasswd
         Note over A: Name occupied and ours: update password (takeover)<br/>Name occupied and real account: create own account NAME-hm
         A-->>O: Exit 0 and stdout "OIDC_ACCOUNT: NAME"

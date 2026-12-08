@@ -1,0 +1,596 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""oidc-cred - hand HM login credentials to scripts in /etc/autoexec.d.
+
+Unprivileged client and root worker in ONE file: without root rights the
+process re-executes itself through `sudo -n` as /usr/local/libexec/oidc-cred
+(the only path the sudoers rule grants). The root half is the ONLY reader of
+the grants directory, so the session account can not read the LRZ
+password or the HM SSO cookies directly:
+
+    /run/oidc-login/grants/<account>/     0700 root:root
+        cloud-storage                     0600 root:root  user_b64/lrz_user/pass_b64
+        sso-cookies                       0600 root:root  one cookie per line
+                                                         (create stdin format)
+        .lock                             0600 root:root  flock target
+        .claims/<secret>/<script>         0600 root:root  one file per consumer
+
+Access rules (decided as root):
+  * account = the passwd entry of SUDO_UID (never an argument), so a caller
+    cannot reach another account's grants;
+  * the caller must descend from a root-owned, non-writable script inside
+    OIDC_AUTOEXEC_DIR - identified by walking /proc/<pid>/stat upwards and
+    resolving each hop's executable/script path;
+  * at most OIDC_CRED_CONSUMES_CLOUD / OIDC_CRED_CONSUMES_SSO distinct scripts
+    may claim a secret; the secret is deleted as soon as the last allowed
+    consumer reports `done` (and by `sweep` at session end in any case).
+
+Subcommands:
+  get <secret>      write the value to stdout (exit 1: no credential for you)
+  done <secret>     claim used -> the secret disappears with the last consumer
+  release <secret>  claim not used -> the slot is available again
+  status            claim state (never values)
+  list              secrets available for the calling account
+  sweep             delete secrets + claims (session end)
+  version
+
+Exit codes: 0 ok, 1 no credential, 2 usage, 3 denied, 4 worker unavailable.
+The protocol stays argv-free and env-free for values (see
+oidc-login/src/mainwindow.cpp: the secret never appears in ps output).
+"""
+import fcntl
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+# Installed root worker (the sudoers rule names exactly this path).
+WORKER = "/usr/local/libexec/oidc-cred"
+
+# Grant directory fallback: only used when the central config has no key
+# (kept in sync with config/oidc-login.conf section 5).
+DEFAULT_GRANTS_DIR = "/run/oidc-login/grants"
+
+# Bash-run-parts compatible name pattern: no dots/odd characters that the
+# dispatcher would skip anyway.
+NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+# Upper bound for a single secret read (cookies are small, the password tiny).
+MAX_SECRET = 1 << 20
+
+# secret -> (config key with the allowed consumer count, fallback)
+SECRETS = {
+    "cloud-storage": ("OIDC_CRED_CONSUMES_CLOUD", 1),
+    "sso-cookies": ("OIDC_CRED_CONSUMES_SSO", 1),
+}
+
+# Central config: /etc/oidc-login/oidc-login.conf (override via OIDC_CONFIG).
+sys.path.insert(0, "/etc/oidc-login")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "config"))
+try:
+    from oidc_config import load_config as _oidc_load_config
+    _oidc_load_config()
+except Exception:
+    pass
+
+
+# Denied is raised for every "you get nothing" case; main() maps it to exit 1.
+class Denied(Exception):
+    """The caller may not have this secret (or it is used up)."""
+
+
+# Owner every grant artefact must have. A function (not the literal 0) so the
+# unit tests can exercise the checks without root; production runs as root and
+# never changes it.
+def _root_uid():
+    return 0
+
+
+# Environment value with fallback (central config filled os.environ above).
+def _env(name, default=""):
+    value = (os.environ.get(name) or "").strip()
+    return value or default
+
+
+# Directory holding one subdirectory per account.
+def grants_base():
+    return _env("OIDC_CRED_GRANTS_DIR", DEFAULT_GRANTS_DIR)
+
+
+# Directory scanned for login scripts (root-owned, not writable).
+def autoexec_dir():
+    return _env("OIDC_AUTOEXEC_DIR", "/etc/autoexec.d")
+
+
+# Maximum number of distinct consumers for one secret (>= 1).
+def max_consumes(secret):
+    key, fallback = SECRETS[secret]
+    try:
+        value = int(_env(key, "") or fallback)
+    except ValueError:
+        value = fallback
+    return max(value, 1)
+
+
+# (name, uid) of the requesting account. SUDO_UID is set by sudo itself and
+# cannot be influenced by the caller; the test override is ignored under sudo.
+def account_from_uid():
+    raw = os.environ.get("SUDO_UID")
+    if raw:
+        try:
+            uid = int(raw)
+        except ValueError:
+            raise Denied("invalid SUDO_UID")
+    else:
+        override = os.environ.get("OIDC_CRED_TEST_UID")
+        if os.geteuid() == 0 and override:
+            try:
+                uid = int(override)
+            except ValueError:
+                raise Denied("invalid OIDC_CRED_TEST_UID")
+        else:
+            uid = os.getuid()
+    try:
+        return pwd.getpwuid(uid).pw_name, uid
+    except KeyError:
+        raise Denied("unknown uid %s" % uid)
+
+
+# Quiet helper: one line on stderr, never a traceback (helpers stay silent).
+def _err(message):
+    if os.environ.get("OIDC_CRED_DEBUG") or os.geteuid() == 0:
+        sys.stderr.write("oidc-cred: %s\n" % message)
+
+
+def _usage(message):
+    sys.stderr.write("oidc-cred: %s\n" % message)
+    sys.stderr.write("usage: oidc-cred {get|done|release} <secret> | "
+                     "status | list | sweep | version\n")
+    return 2
+
+
+# --- /proc inspection (caller identification) -------------------------------
+# /proc/<pid>/stat is parsed without regex on purpose: the comm field may
+# contain spaces and parentheses, so the last ')' is the safe split point.
+def _proc_stat(pid):
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as handle:
+            data = handle.read(4096)
+    except OSError:
+        return None
+    end = data.rfind(b")")
+    if end < 0:
+        return None
+    fields = data[end + 2:].split()
+    if len(fields) < 20:
+        return None
+    try:
+        # fields[0] = state, fields[1] = ppid, fields[19] = starttime
+        return {"ppid": int(fields[1]), "start": int(fields[19])}
+    except ValueError:
+        return None
+
+
+# Real uid of a process (first "Uid:" value) or None.
+def _proc_uid(pid):
+    try:
+        with open("/proc/%d/status" % pid, encoding="utf-8",
+                  errors="replace") as handle:
+            for line in handle:
+                if line.startswith("Uid:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+# Paths that identify the program of <pid>: the executable plus an absolute
+# interpreter argument (python/shell scripts have exe = the interpreter).
+def _proc_paths(pid):
+    paths = []
+    try:
+        paths.append(os.path.realpath("/proc/%d/exe" % pid))
+    except OSError:
+        pass
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as handle:
+            parts = handle.read(4096).split(b"\0")
+    except OSError:
+        parts = []
+    if len(parts) > 1:
+        arg = parts[1].decode("utf-8", "replace")
+        if arg.startswith("/"):
+            paths.append(os.path.realpath(arg))
+    return paths
+
+
+# True only for a regular, root-owned, non-writable, executable file directly
+# inside the autoexec directory. This is the trust anchor of oidc-cred: the
+# account itself can never create such a file (the directory is root-owned).
+def trusted_script(path):
+    base = os.path.realpath(autoexec_dir())
+    path = os.path.realpath(path)
+    directory, name = os.path.split(path)
+    if directory != base or not NAME_RE.match(name):
+        return False
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if info.st_uid != _root_uid() or info.st_mode & 0o022:
+        return False
+    return bool(info.st_mode & 0o100)
+
+
+# Root-owned directory without the given permission bits (symlinks rejected).
+def _trusted_dir(path, mask=0o022):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    return info.st_uid == _root_uid() and not (info.st_mode & mask)
+
+
+# Name of the autoexec script the caller descends from (None = not one).
+# Walking stops at init, after 64 hops, or when /proc/<pid> disappeared - all
+# of which mean "cannot prove the origin", i.e. deny.
+def caller_script(uid, max_hops=64):
+    pid = os.getppid()
+    hops = 0
+    while pid > 1 and hops < max_hops:
+        info = _proc_stat(pid)
+        if info is None:
+            return None
+        for path in _proc_paths(pid):
+            if trusted_script(path) and _proc_uid(pid) == uid:
+                return os.path.basename(os.path.realpath(path))
+        pid = info["ppid"]
+        hops += 1
+    return None
+
+
+# --- grants directory --------------------------------------------------------
+# Per-account directory; root-owned and unreadable for the session account.
+def _account_dir(account):
+    base = grants_base()
+    if not _trusted_dir(base, 0o077):
+        raise Denied("grants directory not usable")
+    path = os.path.join(base, account)
+    if not _trusted_dir(path, 0o077):
+        raise Denied("no grants for this account")
+    return path
+
+
+# Serialises claim handling across parallel login scripts.
+class _Lock(object):
+    def __init__(self, account_dir):
+        self.path = os.path.join(account_dir, ".lock")
+        self.fd = None
+
+    def __enter__(self):
+        self.fd = os.open(self.path,
+                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc_info):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+        return False
+
+
+# --- claims ------------------------------------------------------------------
+# One file per consuming script: "<secret>" is claimed by at most
+# OIDC_CRED_CONSUMES_<SECRET> distinct scripts. Content is "open" or "done".
+def _claims_root(account_dir):
+    return os.path.join(account_dir, ".claims")
+
+
+def _claims_dir(account_dir, secret, create=False):
+    path = os.path.join(_claims_root(account_dir), secret)
+    if create:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chmod(_claims_root(account_dir), 0o700)
+        os.chmod(path, 0o700)
+    return path
+
+
+# Existing claims of a secret: {script: "open"|"done"}.
+def _claims(account_dir, secret):
+    claims = {}
+    path = _claims_dir(account_dir, secret)
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return claims
+    for name in names:
+        if not NAME_RE.match(name):
+            continue
+        try:
+            with open(os.path.join(path, name), encoding="utf-8",
+                      errors="replace") as handle:
+                claims[name] = (handle.read().strip() or "open")
+        except OSError:
+            claims[name] = "open"
+    return claims
+
+
+# Create/update the claim of one script (never follows a symlink).
+def _write_claim(account_dir, secret, script, state):
+    path = os.path.join(_claims_dir(account_dir, secret, create=True), script)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                 0o600)
+    try:
+        os.write(fd, state.encode("ascii") + b"\n")
+    finally:
+        os.close(fd)
+
+
+# Read one grant. Refuses symlinks, foreign owners and group/world-readable
+# files, so a tampered grants directory cannot redirect the read.
+def _read_secret(account_dir, secret):
+    path = os.path.join(account_dir, secret)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise Denied("no %s for this session" % secret)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise Denied("%s is not a regular file" % secret)
+        if info.st_uid != _root_uid() or info.st_mode & 0o077:
+            raise Denied("%s has unsafe ownership/permissions" % secret)
+        return os.read(fd, MAX_SECRET)
+    finally:
+        os.close(fd)
+
+
+# Delete the secret once every allowed consumer finished (done, not released).
+# With fewer claims than allowed the file stays for a late starter; the
+# end-of-session sweep removes it in that case.
+def _prune(account_dir, secret):
+    claims = _claims(account_dir, secret)
+    if len(claims) < max_consumes(secret):
+        return
+    if any(state != "done" for state in claims.values()):
+        return
+    try:
+        os.unlink(os.path.join(account_dir, secret))
+    except OSError:
+        pass
+    try:
+        os.rmdir(_claims_dir(account_dir, secret))
+    except OSError:
+        pass
+
+
+# --- subcommands (root half) -------------------------------------------------
+# Claim on first use and hand out the value. The claim is written before the
+# read so that a parallel consumer cannot delete the secret in between.
+def op_get(account, uid, secret):
+    account_dir = _account_dir(account)
+    script = caller_script(uid)
+    if not script:
+        raise Denied("caller is not a script in %s" % autoexec_dir())
+    with _Lock(account_dir):
+        claims = _claims(account_dir, secret)
+        if script not in claims:
+            allowed = max_consumes(secret)
+            if len(claims) >= allowed:
+                raise Denied("%s already claimed by %d script(s)"
+                             % (secret, allowed))
+        # Read before claiming: a missing/unsafe grant must not leave a claim
+        # behind (that would silently eat one of the allowed consumers).
+        payload = _read_secret(account_dir, secret)
+        if script not in claims:
+            _write_claim(account_dir, secret, script, "open")
+        return payload
+
+
+# Mark the claim as used; the secret disappears with the last consumer.
+def op_done(account, uid, secret):
+    account_dir = _account_dir(account)
+    script = caller_script(uid)
+    if not script:
+        raise Denied("caller is not a script in %s" % autoexec_dir())
+    with _Lock(account_dir):
+        if script in _claims(account_dir, secret):
+            _write_claim(account_dir, secret, script, "done")
+        _prune(account_dir, secret)
+    return b""
+
+
+# Give the slot back (credential fetched but unusable, e.g. no network).
+def op_release(account, uid, secret):
+    account_dir = _account_dir(account)
+    script = caller_script(uid)
+    if not script:
+        raise Denied("caller is not a script in %s" % autoexec_dir())
+    with _Lock(account_dir):
+        try:
+            os.unlink(os.path.join(_claims_dir(account_dir, secret), script))
+        except OSError:
+            pass
+    return b""
+
+
+# Human-readable claim state. Never prints a secret value.
+def op_status(account, uid):
+    account_dir = _account_dir(account)
+    lines = ["account=%s" % account,
+             "script=%s" % (caller_script(uid) or "-")]
+    with _Lock(account_dir):
+        for secret in sorted(SECRETS):
+            claims = _claims(account_dir, secret)
+            allowed = max_consumes(secret)
+            present = os.path.isfile(os.path.join(account_dir, secret))
+            lines.append("%s: max=%d claims=%d remaining=%d state=%s"
+                         % (secret, allowed, len(claims),
+                            max(allowed - len(claims), 0),
+                            "open" if present else "-"))
+            for name in sorted(claims):
+                lines.append("  claim %s=%s" % (name, claims[name]))
+    return "\n".join(lines) + "\n"
+
+
+# Secret names this account currently has (no values).
+def op_list(account, uid):
+    account_dir = _account_dir(account)
+    names = [name for name in sorted(SECRETS)
+             if os.path.isfile(os.path.join(account_dir, name))]
+    return ("\n".join(names) + "\n") if names else ""
+
+
+# Session end: remove secrets and claims, then the directory itself.
+def op_sweep(account, uid):
+    try:
+        account_dir = _account_dir(account)
+    except Denied:
+        return b""          # nothing to clean up
+    with _Lock(account_dir):
+        for secret in SECRETS:
+            try:
+                os.unlink(os.path.join(account_dir, secret))
+            except OSError:
+                pass
+            shutil.rmtree(_claims_dir(account_dir, secret), ignore_errors=True)
+        shutil.rmtree(_claims_root(account_dir), ignore_errors=True)
+    try:
+        os.unlink(os.path.join(account_dir, ".lock"))
+    except OSError:
+        pass
+    try:
+        os.rmdir(account_dir)
+    except OSError:
+        pass
+    return b""
+
+
+# --- dispatch ----------------------------------------------------------------
+# --account <name>: root shells only (SUDO_UID absent), never for `get`. An
+# admin can inspect or sweep another account's grants, a script cannot.
+def _admin_override(args):
+    if "--account" not in args:
+        return None
+    if os.environ.get("SUDO_UID") or os.geteuid() != 0:
+        raise Denied("--account is only available for root")
+    index = args.index("--account")
+    name = args[index + 1] if index + 1 < len(args) else ""
+    if not NAME_RE.match(name or ""):
+        raise Denied("invalid --account value")
+    try:
+        entry = pwd.getpwnam(name)
+    except KeyError:
+        raise Denied("unknown account: %s" % name)
+    return entry.pw_name, entry.pw_uid, args[:index] + args[index + 2:]
+
+
+# Root half: resolve the account, run the subcommand, write only the value.
+def _dispatch_root(op, args):
+    override = None
+    if op in ("status", "list", "sweep"):
+        override = _admin_override(args)
+    if override:
+        account, uid, args = override
+    else:
+        if "--account" in args:
+            return _usage("--account is not available for %s" % op)
+        account, uid = account_from_uid()
+    if op in ("get", "done", "release"):
+        if not args:
+            return _usage("missing secret name")
+        secret = args[0]
+        if secret not in SECRETS:
+            return _usage("unknown secret: %s" % secret)
+        handler = {"get": op_get, "done": op_done,
+                   "release": op_release}[op]
+        payload = handler(account, uid, secret)
+        if payload:
+            sys.stdout.buffer.write(payload)
+            sys.stdout.buffer.flush()
+        return 0
+    if op == "status":
+        sys.stdout.write(op_status(account, uid))
+        sys.stdout.flush()
+        return 0
+    if op == "list":
+        sys.stdout.write(op_list(account, uid))
+        sys.stdout.flush()
+        return 0
+    if op == "sweep":
+        op_sweep(account, uid)
+        return 0
+    return _usage("unknown subcommand: %s" % op)
+
+
+# True for stderr output that came from sudo itself, not from the worker.
+def _sudo_error(data):
+    text = data.decode("utf-8", "replace").lower()
+    return ("sudo:" in text or "password is required" in text
+            or "not allowed" in text)
+
+
+# Unprivileged half: re-execute through sudo -n as the root worker. Output is
+# forwarded byte-exact so that `get` stays binary-safe; nothing else is added
+# to stdout.
+def _run_worker(argv):
+    sudo = shutil.which("sudo")
+    if not sudo:
+        return 4
+    try:
+        done = subprocess.run([sudo, "-n", WORKER] + argv,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=180)
+    except (OSError, subprocess.SubprocessError):
+        return 4
+    if done.stdout:
+        sys.stdout.buffer.write(done.stdout)
+        sys.stdout.buffer.flush()
+    if done.returncode == 0:
+        return 0
+    if not done.stdout and _sudo_error(done.stderr):
+        # No sudoers rule (or a password would be required): report the worker
+        # as unavailable instead of pretending the caller is untrusted.
+        if os.environ.get("OIDC_CRED_DEBUG"):
+            sys.stderr.write(done.stderr.decode("utf-8", "replace"))
+        return 4
+    if done.stderr:
+        sys.stderr.write(done.stderr.decode("utf-8", "replace"))
+    return done.returncode
+
+
+# Entry point: help/version locally, everything else as root (directly or via
+# sudo -n). A `Denied` maps to exit 1 for `get` (no credential, fail-soft) and
+# to 3 for the bookkeeping commands (caller bug).
+def main(argv):
+    args = list(argv)
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    if args[0] == "version":
+        print("oidc-cred 1.0")
+        return 0
+    op, rest = args[0], args[1:]
+    if op not in ("get", "done", "release", "status", "list", "sweep"):
+        return _usage("unknown subcommand: %s" % op)
+    if os.geteuid() != 0:
+        return _run_worker(args)
+    try:
+        return _dispatch_root(op, rest)
+    except Denied as exc:
+        _err(str(exc))
+        return 1 if op == "get" else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

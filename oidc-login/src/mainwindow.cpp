@@ -30,6 +30,7 @@
 // with its own QWebEngineView and returns that view's page, so the main window
 // itself is not replaced.
 QWebEnginePage* CustomWebEnginePage::createWindow(WebWindowType type) {
+    Q_UNUSED(type);
     // Create a dialog to contain the new QWebEngineView
     QDialog* dialog = new QDialog();
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -37,6 +38,10 @@ QWebEnginePage* CustomWebEnginePage::createWindow(WebWindowType type) {
 
     QVBoxLayout* layout = new QVBoxLayout(dialog);
     QWebEngineView* newView = new QWebEngineView(dialog);
+    // Bind the popup to the same (off-the-record) profile as the parent page;
+    // a plain QWebEngineView would silently fall back to the default profile
+    // and write its cookies/cache to disk.
+    newView->setPage(new CustomWebEnginePage(profile(), newView));
     layout->addWidget(newView);
 
     dialog->setLayout(layout);
@@ -69,9 +74,12 @@ static void loadCentralConfig()
         return;
     RequestInterceptor::s_config = OidcConfig::load();
 }
-RequestInterceptor::RequestInterceptor(CredentialBridge *bridge, QObject *parent)
+RequestInterceptor::RequestInterceptor(CredentialBridge *bridge,
+                                       QWebEngineProfile *profile,
+                                       QObject *parent)
     : QWebEngineUrlRequestInterceptor(parent)
     , m_bridge(bridge)
+    , m_profile(profile)
 {
     loadCentralConfig();
     const QMap<QString, QString> &cfg = s_config;
@@ -128,7 +136,7 @@ void RequestInterceptor::emitAutoLogin(const QString &userName, const QString &p
 void RequestInterceptor::interceptRequest(QWebEngineUrlRequestInfo &info) {
     // React on specific web page being requested. Compared without
     // query string, so that "…/redirect_uri?code=…" also counts as the target page -
-    // that is exactly where mod_auth_openidc sets its session after login.
+    // that is where mod_auth_openidc sets its session after login.
     static bool watcherInstalled = false;
     const QString requestedPage = info.requestUrl().adjusted(
             QUrl::RemoveQuery | QUrl::RemoveFragment).toString();
@@ -141,8 +149,11 @@ void RequestInterceptor::interceptRequest(QWebEngineUrlRequestInfo &info) {
     }
     if (isTargetPage && !watcherInstalled) {
         watcherInstalled = true;
-        // Access the cookie store
-        QWebEngineProfile *profile = QWebEngineProfile::defaultProfile();
+        // Access the cookie store of THIS window's profile. The profile is
+        // off-the-record (see MainWindow::MainWindow), so the captured cookies
+        // exist only in memory and never in a profile on disk.
+        QWebEngineProfile *profile = m_profile ? m_profile
+                                               : QWebEngineProfile::defaultProfile();
         if (profile) {
             QWebEngineCookieStore *cookieStore = profile->cookieStore();
             if (cookieStore) {
@@ -355,9 +366,23 @@ void RequestInterceptor::reactOnSessionCookieFound(const QList<QNetworkCookie> &
                         // in the script may change it (lowercase, @-part removed, digits removed).
                         emitAutoLogin(accountName.isEmpty() ? userName : accountName, passWord);
                     } else {
+                        const QString errText = QString::fromUtf8(err).trimmed();
+                        // The greeter parses "OIDC_ACCOUNT_ERROR:" from stdout
+                        // (sddm-theme/Main.qml). Without forwarding, an
+                        // auto-login failure only shows "Code <n>" and the
+                        // user never learns that e.g. the OIDC session check
+                        // rejected the login (exit 14/15).
+                        if (m_quiet) {
+                            const QStringList errLines = errText.split(QLatin1Char('\n'));
+                            for (const QString &errLine : errLines) {
+                                if (errLine.startsWith(QStringLiteral("OIDC_ACCOUNT_ERROR:")))
+                                    QTextStream(stdout) << errLine << '\n';
+                            }
+                            QTextStream(stdout).flush();
+                        }
                         showWarning(tr("HM Account"),
                                     tr("The temporary account could not be created:\n%1")
-                                        .arg(QString::fromUtf8(err).trimmed()));
+                                        .arg(errText));
                     }
                 } else {
                     // Helper timed out; no stdout report in auto-login mode.
@@ -396,6 +421,14 @@ MainWindow::MainWindow(QWidget *parent)
 {
     ui->setupUi(this);
     isInitiallyShown = true;
+
+    // Dedicated off-the-record profile: a QWebEngineProfile constructed without
+    // a storage name keeps cookies, local storage and cache in memory (Qt docs:
+    // "leaves no record on the local machine"). It must exist before the first
+    // page is created, otherwise that page binds to the default profile.
+    m_profile = new QWebEngineProfile(this);
+    m_profile->setHttpCacheType(QWebEngineProfile::MemoryHttpCache);
+
     loadCentralConfig();
 
     // Remove blank space around webbrowser widget
@@ -409,10 +442,11 @@ MainWindow::MainWindow(QWidget *parent)
     // WebChannel + CredentialBridge for capturing the HM credentials
     setupCredentialCapture();
 
-    // Intercept and modify web requests
-    QWebEngineProfile *profile = QWebEngineProfile::defaultProfile();
-    RequestInterceptor *interceptor = new RequestInterceptor(m_credentialBridge);
-    profile->setUrlRequestInterceptor(interceptor);
+    // Intercept and modify web requests. The interceptor gets the same
+    // off-the-record profile so that it watches the cookie store that actually
+    // receives the IdP/RP session cookies.
+    RequestInterceptor *interceptor = new RequestInterceptor(m_credentialBridge, m_profile);
+    m_profile->setUrlRequestInterceptor(interceptor);
 
     // From the cookie find on (post-login phase: network release, account creation)
     // aborting is no longer sensible/possible.
@@ -424,8 +458,8 @@ MainWindow::MainWindow(QWidget *parent)
         }
     });
 
-    // Set custom web engine page
-    CustomWebEnginePage* customPage = new CustomWebEnginePage(this);
+    // Set custom web engine page (bound to the off-the-record profile)
+    CustomWebEnginePage* customPage = new CustomWebEnginePage(m_profile, this);
     ui->webEngineView->setPage(customPage);
 
     // Install the WebChannel transport + capture script in the isolated world
@@ -462,9 +496,6 @@ void MainWindow::showEvent(QShowEvent *event)
 // Ctrl+Plus / Ctrl+Equal / Ctrl+Minus zoom the page.
 // Alt+Left/Right (back/forward) is handled in eventFilter(), because that one is
 // installed application-wide and thus also works while the web view has the focus.
-// Backspace is deliberately NOT intercepted any more: the old branch called
-// webEngineView->back() and would swallow every Backspace inside the login
-// form, so text could no longer be deleted.
 void MainWindow::keyPressEvent(QKeyEvent *event)
 {
     if (event->key() == Qt::Key_F5) {
@@ -497,6 +528,49 @@ void MainWindow::setupCredentialCapture()
     m_webChannel->registerObject(QStringLiteral("oidcBridge"), m_credentialBridge);
 }
 
+// Reduces one OIDC_CAPTURE_PATTERNS entry to a bare lower-case hostname:
+//   "https://*.hm.edu/*"      -> "hm.edu"      (host + its subdomains)
+//   "https://login.cs.hm.edu/" -> "login.cs.hm.edu"
+//   "http://[::1]:8080/x"      -> "::1"
+//   "*", "https://*/*"        -> "" (nothing to restrict)
+// Ports, paths, userinfo and a leading wildcard label are dropped.
+static QString hostFromPattern(const QString &pattern)
+{
+    QString value = pattern.trimmed();
+    const int scheme = value.indexOf(QStringLiteral("://"));
+    if (scheme >= 0)
+        value = value.mid(scheme + 3);
+    const int at = value.indexOf(QLatin1Char('@'));
+    if (at >= 0)
+        value = value.mid(at + 1);
+    for (int i = 0; i < value.size(); ++i) {
+        const QChar c = value.at(i);
+        if (c == QLatin1Char('/') || c == QLatin1Char('?')
+                || c == QLatin1Char('#')) {
+            value.truncate(i);
+            break;
+        }
+    }
+    if (value.startsWith(QLatin1Char('['))) {          // IPv6 literal
+        const int close = value.indexOf(QLatin1Char(']'));
+        if (close > 0)
+            value = value.mid(1, close - 1);
+    } else {
+        const int colon = value.indexOf(QLatin1Char(':'));
+        if (colon >= 0)
+            value.truncate(colon);                     // drop ":port"
+    }
+    if (value.startsWith(QStringLiteral("*.")))
+        value = value.mid(2);
+    else if (value.contains(QLatin1Char('*')))
+        return QString();                              // "*" -> any host
+    while (value.startsWith(QLatin1Char('.')))
+        value.remove(0, 1);
+    while (value.endsWith(QLatin1Char('.')))
+        value.chop(1);
+    return value.toLower();
+}
+
 // Injects the credential-capture script into the given page: builds the JS
 // source from the preamble (allowed hosts), the official qwebchannel client and
 // the capture script, then installs the script and the WebChannel transport in
@@ -506,33 +580,36 @@ void MainWindow::installCredentialCapture(QWebEnginePage *page)
     if (!page || !m_webChannel)
         return;
 
-    // Allowed domains: central config OIDC_CAPTURE_PATTERNS (env > file);
-    // only honoured when the key exists (empty = watch all domains).
+    // Allowed domains: central config OIDC_CAPTURE_PATTERNS (env > file).
+    // An empty list means "no restriction" (the HM login spans several hosts);
+    // a non-empty list is enforced inside the capture script, so the page
+    // itself cannot lift it.
     QStringList patterns = captureMatchPatterns;
     if (RequestInterceptor::s_config.contains(QStringLiteral("OIDC_CAPTURE_PATTERNS")))
         patterns = RequestInterceptor::cfgList("OIDC_CAPTURE_PATTERNS");
 
-    // Extract the domains from the patterns (for the JS hostname check)
     QStringList allowedHosts;
+    bool allowAll = patterns.isEmpty();
     for (const QString &pattern : patterns) {
-        QString host = pattern;
-        host.remove(QStringLiteral("https://"));
-        host.remove(QStringLiteral("http://"));
-        host.remove(QLatin1Char('*'));
-        const int port = host.indexOf(QLatin1Char(':'));
-        if (port >= 0)
-            host.truncate(port);
-        const int slash = host.indexOf(QLatin1Char('/'));
-        if (slash >= 0)
-            host.truncate(slash);
-        if (!host.isEmpty() && !allowedHosts.contains(host))
+        const QString host = hostFromPattern(pattern);
+        if (host.isEmpty()) {
+            allowAll = true;                 // "*" or an unparsable entry
+            continue;
+        }
+        if (!allowedHosts.contains(host))
             allowedHosts << host;
     }
+    if (allowAll)
+        allowedHosts.clear();                // empty = capture everywhere
 
     // JS preamble + official qwebchannel.js client (Qt 6.4.2) + capture script
     QStringList jsHosts;
-    for (const QString &h : allowedHosts)
-        jsHosts << QLatin1Char('\'') + h + QLatin1Char('\'');
+    for (const QString &h : allowedHosts) {
+        QString escaped = h;
+        escaped.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+        escaped.replace(QLatin1Char('\''), QStringLiteral("\\'"));
+        jsHosts << QLatin1Char('\'') + escaped + QLatin1Char('\'');
+    }
     const QString preamble = QStringLiteral("var oidcAllowedHosts = [%1];\n")
             .arg(jsHosts.join(QStringLiteral(", ")));
 
@@ -543,6 +620,10 @@ void MainWindow::installCredentialCapture(QWebEnginePage *page)
     QWebEngineScript script;
     script.setName(QStringLiteral("oidc-login-credential-capture"));
     script.setInjectionPoint(QWebEngineScript::DocumentCreation);
+    // Must run in the SAME world as the WebChannel transport installed below:
+    // otherwise window.qt.webChannelTransport does not exist there and the page
+    // could read or rewrite oidcAllowedHosts (Qt defaults to MainWorld).
+    script.setWorldId(QWebEngineScript::ApplicationWorld);
     // Also run in subframes (login/2FA pages partly use iframes).
     script.setRunsOnSubFrames(true);
     script.setSourceCode(scriptSource);
@@ -577,18 +658,11 @@ void MainWindow::afterWindowVisible()
 // because QtWebEngine delivers key events to its internal delegate widget
 // instead of the QWebEngineView.
 // Handled here: Alt+Left/Right (history back/forward).
-//
-// IMPORTANT: Backspace is deliberately NOT intercepted. Previously a
-// Backspace branch called webEngineView->back() ("this event does not happen", because
-// the filter only sat on the web view and KeyPress never arrived there). Since the
-// filter is installed app-wide, that branch would swallow every Backspace in
-// the login form - characters could no longer be deleted.
 bool MainWindow::eventFilter(QObject* obj, QEvent* event)
 {
     if (event->type() == QEvent::KeyPress) {
         QKeyEvent* keyEvent = static_cast<QKeyEvent*>(event);
-        // Back/forward like in a browser (Alt+Left / Alt+Right). Replaces the
-        // previously used Backspace and does not collide with text input.
+        // Back/forward like in a browser (Alt+Left / Alt+Right).
         // Note: depending on the keyboard layout Alt may also arrive with Meta/GroupSwitch as
         // modifier, so we check via flag instead of exact equality.
         if (keyEvent->modifiers().testFlag(Qt::AltModifier)) {
@@ -606,12 +680,11 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* event)
 }
 
 // Creates the always visible "Abbrechen" button in the status bar and installs
-// the application-wide event filter for the browser shortcuts (Alt+Left/Right).
+// the application-wide event filter for the browser shortcuts.
 // Background: the SDDM greeter runs in an X session without a window manager.
 // Its child windows therefore have no window decorations (no title bar, no
 // close button) and window-manager shortcuts like Alt+F4 do not work. Without
-// this button the maximized browser window could not be closed at all, so the
-// user was stuck and could not get back to the normal login.
+// this button the maximized browser window could not be closed at all.
 void MainWindow::setupAbortUi()
 {
     ui->statusbar->setSizeGripEnabled(false);

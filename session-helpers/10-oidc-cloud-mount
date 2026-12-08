@@ -1,0 +1,10 @@
+#!/bin/sh
+# Login helper: LRZ network drive (installed to /etc/autoexec.d/10-oidc-cloud-mount).
+# oidc-cred: cloud-storage
+#
+# Runs as the session account and gets the LRZ credentials from oidc-cred.
+# NO `exec` on purpose: oidc-cred identifies the calling script by walking the
+# process tree up to a root-owned file in /etc/autoexec.d, so this wrapper has
+# to stay the parent of the actual helper.
+/usr/local/bin/oidc-cloud-mount "$@"
+exit $?

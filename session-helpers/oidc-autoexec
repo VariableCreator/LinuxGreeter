@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""oidc-autoexec - run the login scripts in OIDC_AUTOEXEC_DIR (/etc/autoexec.d).
+
+Started once per graphical session by /etc/xdg/autostart/oidc-autoexec.desktop.
+Every entry of the directory that is
+
+  * a regular file (symlinks and directories are ignored),
+  * owned by root,
+  * not group/world writable,
+  * executable by the owner,
+  * named [A-Za-z0-9_.-]+ (run-parts compatible),
+
+is executed as the session user, in parallel, with a per-script timeout. Output
+goes to ~/.cache/oidc-login/logs/<script>.log (0600) and never to the journal:
+the helpers are silent by design and a login must not produce noise.
+
+Credentials are NOT exported. A script that needs the LRZ password or the HM
+SSO cookies asks oidc-cred (see session-helpers/oidc-cred); the number of
+scripts allowed to consume each secret is configured in
+/etc/oidc-login/oidc-login.conf (OIDC_CRED_CONSUMES_CLOUD / _SSO).
+
+After the last script exited, `oidc-cred sweep` deletes whatever a skipped or
+crashed script left behind, so nothing stays in /run until logout.
+
+Options:
+  --status   show the scripts found, the boot stamp and the log files
+  --help
+
+Env/config (env wins, values come from /etc/oidc-login/oidc-login.conf):
+  OIDC_AUTOEXEC_DIR          default /etc/autoexec.d
+  OIDC_AUTOEXEC_TIMEOUT      per script, seconds (default 120)
+  OIDC_AUTOEXEC_ALL_USERS    true = also for accounts we did not create
+  OIDC_ACCOUNTS_FILE         tracking file for the HM session accounts
+"""
+import concurrent.futures
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+
+NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+# Exit code recorded in the log summary for a script that hit its timeout.
+EXIT_TIMEOUT = 124
+
+sys.path.insert(0, "/etc/oidc-login")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "config"))
+try:
+    from oidc_config import load_config as _oidc_load_config
+    _oidc_load_config()
+except Exception:
+    pass
+
+
+# Environment value with fallback.
+def _env(name, default=""):
+    value = (os.environ.get(name) or "").strip()
+    return value or default
+
+
+# Boolean config value: 1/true/yes/on (case-insensitive).
+def _bool_env(name):
+    return _env(name).lower() in ("1", "true", "yes", "on")
+
+
+# Positive integer config value, or the fallback.
+def _int_env(name, fallback):
+    try:
+        value = int(_env(name, "") or fallback)
+    except ValueError:
+        value = fallback
+    return value if value > 0 else fallback
+
+
+def autoexec_dir():
+    return _env("OIDC_AUTOEXEC_DIR", "/etc/autoexec.d")
+
+
+def accounts_file():
+    return _env("OIDC_ACCOUNTS_FILE", "/etc/oidc-login/session-accounts")
+
+
+def current_user():
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except Exception:
+        return _env("USER", "unknown")
+
+
+def home():
+    return os.path.expanduser("~")
+
+
+# Cache/state directory of the session user (0700).
+def state_dir():
+    path = os.path.join(home(), ".cache", "oidc-login")
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def log_dir():
+    path = os.path.join(state_dir(), "logs")
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+# Membership in the credential group. install.sh creates it and
+# oidc-session-account adds every tracked account to it, so this is the
+# readable equivalent of the tracking file (which is 0600 root:root and can
+# NOT be opened by a user process).
+def in_cred_group():
+    group = _env("OIDC_CRED_GROUP", "oidc-session")
+    try:
+        import grp
+        entry = grp.getgrnam(group)
+    except (KeyError, ImportError):
+        return False
+    if entry.gr_gid in os.getgroups():
+        return True
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name in entry.gr_mem
+    except Exception:
+        return False
+
+
+# Tracking file: readable only by root (0600). Kept as a fallback so a
+# root-started dispatcher (debugging) still sees the accounts.
+def tracked():
+    try:
+        with open(accounts_file(), encoding="utf-8", errors="replace") as handle:
+            return current_user() in {line.strip() for line in handle}
+    except OSError:
+        return False
+
+
+# Only tracked HM session accounts run the directory, unless explicitly opened
+# to every user (normal accounts then have no grants anyway).
+def allowed():
+    if _bool_env("OIDC_AUTOEXEC_ALL_USERS"):
+        return True
+    return in_cred_group() or tracked()
+
+
+# Owner every grant artefact must have. A function (not the literal 0) so the
+# unit tests can exercise the checks without root; production never changes it.
+def _root_uid():
+    return 0
+
+
+# True for an entry the dispatcher is willing to execute.
+def runnable(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):      # skips symlinks, dirs, sockets
+        return False
+    if info.st_uid != _root_uid():           # root-installed only
+        return False
+    if info.st_mode & 0o022:                # never group/world writable
+        return False
+    return bool(info.st_mode & 0o111)
+
+
+# Valid entries of the directory, in run-parts (alphabetical) order.
+def discover(path):
+    scripts = []
+    try:
+        names = sorted(os.listdir(path))
+    except OSError:
+        return scripts
+    for name in names:
+        if not NAME_RE.match(name):
+            continue
+        full = os.path.join(path, name)
+        if runnable(full):
+            scripts.append(full)
+    return scripts
+
+
+# Boot id: a session must run the directory only once per boot. The stamp is
+# removed at logout (oidc-session-account purge-state), so a re-login in the
+# same boot runs again with the freshly minted grants.
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def stamp_path():
+    return os.path.join(state_dir(), "autostart.stamp")
+
+
+def already_ran():
+    current = boot_id()
+    if not current:
+        return False
+    try:
+        with open(stamp_path(), encoding="utf-8") as handle:
+            return handle.read().strip() == current
+    except OSError:
+        return False
+
+
+def mark_ran():
+    try:
+        fd = os.open(stamp_path(),
+                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                     0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(boot_id() + "\n")
+    except OSError:
+        pass
+
+
+# SIGTERM, then SIGKILL: the script runs in its own session/process group, so
+# its children (network waits, gio) die with it.
+def terminate(proc):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+# Run one script. Returns (name, exit code). The log file is the only output
+# sink: stdout/stderr of the helper never reach the journal.
+def run_one(path, timeout):
+    name = os.path.basename(path)
+    log = os.path.join(log_dir(), name + ".log")
+    try:
+        sink = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                       0o600)
+    except OSError:
+        sink = subprocess.DEVNULL
+    env = dict(os.environ)
+    env["OIDC_AUTOEXEC_SCRIPT"] = name
+    try:
+        proc = subprocess.Popen([path], cwd=home(), env=env,
+                                stdin=subprocess.DEVNULL, stdout=sink,
+                                stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    except OSError:
+        if sink != subprocess.DEVNULL:
+            os.close(sink)
+        return name, 127
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        terminate(proc)
+        code = EXIT_TIMEOUT
+    finally:
+        if sink != subprocess.DEVNULL:
+            os.close(sink)
+    return name, code
+
+
+# Run every discovered script in parallel and return {name: exit code}.
+def run_all(scripts, timeout):
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(scripts)) as pool:
+        futures = [pool.submit(run_one, path, timeout) for path in scripts]
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                name, code = future.result()
+            except Exception:
+                continue
+            results[name] = code
+    return results
+
+
+# Delete grants a skipped or crashed script left behind (fail-soft: without
+# oidc-cred nothing happens, the PAM logout hook purges them in any case).
+def sweep():
+    client = _env("OIDC_CRED_BIN", "/usr/local/bin/oidc-cred")
+    try:
+        subprocess.run([client, "sweep"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+# Diagnostic output (never a secret value): what would run, what ran this boot.
+def print_status():
+    name = current_user()
+    print("user=%s tracked=%s group=%s autoexec=%s"
+          % (name, "yes" if allowed() else "no",
+             "yes" if in_cred_group() else "no", autoexec_dir()))
+    print("ran_this_boot=%s" % ("yes" if already_ran() else "no"))
+    scripts = discover(autoexec_dir())
+    if not scripts:
+        print("scripts: none")
+        return
+    for path in scripts:
+        log = os.path.join(log_dir(), os.path.basename(path) + ".log")
+        try:
+            info = os.stat(log)
+            age = int(info.st_mtime)
+        except OSError:
+            age = 0
+        print("script=%s log=%s mtime=%s"
+              % (os.path.basename(path), log, age if age else "-"))
+
+
+def main(argv):
+    args = list(argv)
+    if "--help" in args or "-h" in args:
+        print(__doc__)
+        return 0
+    if "--status" in args:
+        print_status()
+        return 0
+    if not allowed():
+        return 0
+    if already_ran():
+        return 0
+    scripts = discover(autoexec_dir())
+    if not scripts:
+        return 0
+    mark_ran()
+    run_all(scripts, _int_env("OIDC_AUTOEXEC_TIMEOUT", 120))
+    sweep()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
