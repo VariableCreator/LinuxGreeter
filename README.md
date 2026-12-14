@@ -1,4 +1,4 @@
-﻿# SDDM Greeter with HM Login (oidc-login)
+# SDDM Greeter with HM Login (oidc-login)
 
 Extension of the SDDM Greeter with a “HM Login” button.
 This starts the web browser `oidc-login`, which performs
@@ -107,6 +107,199 @@ sudo /usr/local/sbin/oidc-session-account cleanup-all --force   # deletes all
 ```
 
 Running sessions and not tracked accounts remain untouched.
+
+## Adding Custom Login Scripts (`/etc/autoexec.d`)
+
+Graphical logins for HM session accounts automatically run `/usr/local/bin/oidc-autoexec`. It implements a `run-parts`-style runner over `/etc/autoexec.d` that executes all valid scripts in parallel as the logged-in session user, with a per-script timeout (`OIDC_AUTOEXEC_TIMEOUT`, default `120` s) and private log files under `~/.cache/oidc-login/logs/<script>.log` (mode `0600`).
+
+Secrets are not exported into the environment or readable directly by the user. Instead, scripts that need the captured HM/LRZ password or HM SSO cookies request them through `/usr/local/bin/oidc-cred`.
+
+### 1. Script requirements
+
+Both `oidc-autoexec` and `oidc-cred` enforce the following rules on every file in `/etc/autoexec.d`:
+
+* **Regular file directly in `/etc/autoexec.d`** — symlinks and subdirectories are ignored.
+* **Owned by `root:root`, executable, and not group/world writable** — install with mode `0755` (`sudo install -m 0755 -o root -g root <file> /etc/autoexec.d/<name>`).
+* **`run-parts`-compatible filename** — only `[A-Za-z0-9_.-]+` (no spaces or special characters).
+* **Do not use `exec` in wrapper scripts that call `oidc-cred`** — `oidc-cred` authorizes callers by walking `/proc/<pid>/stat` upward to a trusted root-owned file in `/etc/autoexec.d`. Replacing the wrapper process with `exec /usr/local/bin/my-helper` breaks that ancestry chain and causes `oidc-cred` to deny access. Call `/usr/local/bin/my-helper "$@"` followed by `exit $?` instead (see `session-helpers/10-oidc-cloud-mount`).
+* **Detached background processes** cannot call `oidc-cred` after their `/etc/autoexec.d` parent exits. Fetch the secret before detaching and pass it via `stdin`.
+
+### 2. Declaring credentials & configuring `install.sh`
+
+`install.sh` refuses to finish if the number of scripts in `/etc/autoexec.d` declaring a secret disagrees with the configured consumer limit.
+
+* **If your script does NOT use credentials or cookies:** No declaration comment or config change is needed.
+* **If your script DOES use credentials and/or cookies:**
+  1. **Add a header comment** inside your script in `/etc/autoexec.d` declaring which secret(s) it consumes:
+     ```sh
+     # oidc-cred: cloud-storage
+     ```
+     ```sh
+     # oidc-cred: sso-cookies
+     ```
+     Or comma-separated if a single script consumes both:
+     ```sh
+     # oidc-cred: cloud-storage,sso-cookies
+     ```
+  2. **Update the consumer count in `config/oidc-login.conf`** to match the **total** number of scripts in `/etc/autoexec.d` declaring that secret (including the two shipped scripts `10-oidc-cloud-mount` and `20-oidc-sso-cookie`):
+     ```ini
+     # Example: 10-oidc-cloud-mount + 1 custom script using cloud-storage
+     OIDC_CRED_CONSUMES_CLOUD=2
+
+     # Example: 20-oidc-sso-cookie + 1 custom script using sso-cookies
+     OIDC_CRED_CONSUMES_SSO=2
+     ```
+  3. **Re-run `sudo ./install.sh`**.
+
+> `install.sh` only overwrites its own `10-oidc-cloud-mount` and `20-oidc-sso-cookie` entries — custom scripts placed in `/etc/autoexec.d` are preserved across reinstalls.
+
+### 3. Using `oidc-cred` and grant payload formats
+
+Authorized scripts interact with `/usr/local/bin/oidc-cred`:
+
+| Command | Behavior |
+|---|---|
+| `oidc-cred get <secret>` | Claims `<secret>` (`cloud-storage` or `sso-cookies`) for this script and writes the raw payload to `stdout`. Exit `0` = ok, `1` = unavailable/denied (treat as fail-soft), `4` = broker unavailable. |
+| `oidc-cred done <secret>` | Marks this script's claim as completed. Once all `OIDC_CRED_CONSUMES_*` scripts report `done`, the grant file in `/run/oidc-login/grants/<account>/` is deleted immediately. |
+| `oidc-cred release <secret>` | Releases the claim without consuming the slot (use when an attempt failed transiently, e.g. network down). |
+| `oidc-cred status` | Shows claim counts and state for the current account. |
+
+If you write your new login script in Python, you do not need to call `/usr/local/bin/oidc-cred` manually. A wrapper (used by `oidc-cloud-mount` and `oidc-sso-cookie` themselves) is already installed at `/etc/oidc-login/oidc_cred.py`. It handles calling `oidc-cred`, timeouts, and quiet error handling for you — returning `bytes` on success or `None` when no grant is available so your script can fail soft cleanly:
+
+```python
+import sys
+sys.path.insert(0, "/etc/oidc-login")
+from oidc_cred import cred_get, cred_finish
+
+payload = cred_get("cloud-storage")
+# ... use payload ...
+cred_finish("cloud-storage", used=True)  # True -> done, False -> release
+```
+
+#### Payload format: `cloud-storage`
+
+Three `key=value` lines (Base64 is used for safe line framing):
+
+```text
+user_b64=<base64 of HM username>
+lrz_user=<LRZ login, e.g. hm-k12345>
+pass_b64=<base64 of HM/LRZ password>
+```
+
+#### Payload format: `sso-cookies`
+
+One tab-separated (`\t`) line per captured cookie (up to 32 lines):
+
+```text
+<name_b64>	<value_b64>	<host>	<path>	<expiry>	<secure>	<httponly>
+```
+
+`expiry` is a Unix timestamp in seconds (`0` for session cookies); `secure` and `httponly` are `0` or `1`.
+
+### 4. Examples
+
+#### Example A: Plain login script (no credentials)
+
+No `# oidc-cred:` header and no change to `config/oidc-login.conf` required:
+
+```bash
+#!/bin/sh
+# /etc/autoexec.d/30-welcome-dir
+mkdir -p "$HOME/Workspace"
+```
+
+```bash
+sudo install -m 0755 -o root -g root 30-welcome-dir /etc/autoexec.d/30-welcome-dir
+```
+
+#### Example B: Shell script using `cloud-storage` (username + password)
+
+```bash
+#!/bin/bash
+# /etc/autoexec.d/30-custom-vpn
+# oidc-cred: cloud-storage
+set -euo pipefail
+
+payload="$(/usr/local/bin/oidc-cred get cloud-storage)" || exit 0
+
+hm_user=""
+lrz_user=""
+hm_pass=""
+while IFS='=' read -r k v; do
+    case "$k" in
+        user_b64) hm_user="$(printf '%s' "$v" | base64 -d)" ;;
+        lrz_user) lrz_user="$v" ;;
+        pass_b64) hm_pass="$(printf '%s' "$v" | base64 -d)" ;;
+    esac
+done <<< "$payload"
+unset payload
+
+# Pass secrets via stdin
+if printf '%s\n' "$hm_pass" | /usr/local/bin/my-vpn-connect --user "$hm_user"; then
+    unset hm_pass
+    /usr/local/bin/oidc-cred done cloud-storage
+else
+    unset hm_pass
+    /usr/local/bin/oidc-cred release cloud-storage
+fi
+```
+
+Install the script, configure `OIDC_CRED_CONSUMES_CLOUD=2` in `config/oidc-login.conf`, and run `sudo ./install.sh`:
+
+```bash
+sudo install -m 0755 -o root -g root 30-custom-vpn /etc/autoexec.d/30-custom-vpn
+# Set OIDC_CRED_CONSUMES_CLOUD=2 in config/oidc-login.conf, then:
+sudo ./install.sh
+```
+
+#### Example C: Python script using `sso-cookies`
+
+```python
+#!/usr/bin/env python3
+# /etc/autoexec.d/40-custom-sso-import
+# oidc-cred: sso-cookies
+import base64
+import sys
+
+sys.path.insert(0, "/etc/oidc-login")
+from oidc_cred import cred_get, cred_finish
+
+raw = cred_get("sso-cookies")
+if not raw:
+    sys.exit(0)  # fail-soft when no grant is available
+
+cookies = []
+for line in raw.decode("utf-8", "replace").splitlines():
+    parts = line.split("\t")
+    if len(parts) < 7:
+        continue
+    cookies.append({
+        "name": base64.b64decode(parts[0]).decode("utf-8", "replace"),
+        "value": base64.b64decode(parts[1]).decode("utf-8", "replace"),
+        "host": parts[2],
+        "path": parts[3],
+        "expiry": int(parts[4] or 0),
+        "secure": parts[5] == "1",
+        "httponly": parts[6] == "1",
+    })
+
+ok = True
+try:
+    # Import `cookies` into your target browser or tool here
+    pass
+except Exception:
+    ok = False
+finally:
+    cred_finish("sso-cookies", used=ok)
+```
+
+Install the script, configure `OIDC_CRED_CONSUMES_SSO=2` in `config/oidc-login.conf`, and run `sudo ./install.sh`:
+
+```bash
+sudo install -m 0755 -o root -g root 40-custom-sso-import /etc/autoexec.d/40-custom-sso-import
+# Set OIDC_CRED_CONSUMES_SSO=2 in config/oidc-login.conf, then:
+sudo ./install.sh
+```
 
 ## Directories
 
