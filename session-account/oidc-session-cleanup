@@ -3,9 +3,18 @@
 #
 # pam_exec wrapper for the SDDM PAM services:
 #   open_session  -> "one session per boot" lock: mark the system as used in
-#                    the volatile /run filesystem and write /run/nologin so
+#                    the volatile /run filesystem (/run/hm-session-used) so
 #                    pam_nologin blocks any further non-root login until the
 #                    next restart (see OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT).
+#                    install.sh points pam_nologin at exactly this file
+#                    (file=, ONLY in the SDDM, console and SSH stacks - never
+#                    in sddm-greeter). The GLOBAL /run/nologin is deliberately
+#                    not used: desktop screen lockers on Debian/Ubuntu
+#                    (/usr/lib/pam.d/kde for Plasma, gdm-password for GNOME)
+#                    include pam_nologin WITHOUT file=, so a global file would
+#                    also refuse to unlock the session's own screen saver -
+#                    with an admin account the user would be locked out until
+#                    the next restart.
 #                    Armed ONLY for accounts that actually have sudo
 #                    (OIDC_SESSION_SUDO): the lock's premise is "the session
 #                    had admin rights, the boot is compromised". An account
@@ -37,7 +46,7 @@
 #
 # SECURITY BOUNDARY: this is operating safety, not protection against a
 # malicious local root. A user with full sudo can delete /run/hm-session-used
-# and /run/nologin or edit PAM and bypass the lock; real isolation between two
+# or edit PAM and bypass the lock; real isolation between two
 # users needs an out-of-OS reset (VM/hypervisor, WoL/management reboot).
 #
 # Silent by design: no log file, stdout/stderr discarded so logout
@@ -76,10 +85,9 @@ LOCKDOWN="$(conf_value OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT)"
 LOGOFF_ACTION="$(conf_value OIDC_LOGOFF_ACTION)"
 SESSION_SUDO="$(conf_value OIDC_SESSION_SUDO)"
 
-# Volatile state: /run is a tmpfs, so both files vanish on the next restart -
+# Volatile state: /run is a tmpfs, so the marker vanishes on the next restart -
 # exactly the "no other login before a restart" semantics.
 MARKER="/run/hm-session-used"
-NOLOGIN="/run/nologin"
 NOLOGIN_MSG="System wurde bereits genutzt. Bitte neu starten."
 
 # Truthy parser for the flat config (true/1/yes/on, case-insensitive).
@@ -101,7 +109,7 @@ session_has_sudo() {
     return 0
 }
 
-# open_session: mark the boot as used and arm pam_nologin.
+# open_session: mark the boot as used and arm the login gate.
 # ONLY for HM session accounts (tracked in $ACCOUNTS_FILE) - a normal local
 # user (e.g. 'devbox') must keep the normal logout/login behaviour. Skipped for
 # root and for the greeter's own 'sddm' session (the greeter uses the
@@ -119,12 +127,11 @@ mark_session_used() {
     fi
     # One-session-per-boot applies to HM admin accounts only.
     grep -qx "${PAM_USER:-}" "$ACCOUNTS_FILE" 2>/dev/null || return 0
-    : > "$MARKER" 2>/dev/null || return 0
+    # The message IS the file content on purpose: pam_nologin prints the
+    # content of its file= to a refused login (same text as the greeter's
+    # locked state), and 'cat' explains the state to an administrator.
+    printf '%s\n' "$NOLOGIN_MSG" > "$MARKER" 2>/dev/null || return 0
     chmod 0644 "$MARKER" 2>/dev/null || true
-    if [ ! -f "$NOLOGIN" ]; then
-        printf '%s\n' "$NOLOGIN_MSG" > "$NOLOGIN" 2>/dev/null || true
-        chmod 0644 "$NOLOGIN" 2>/dev/null || true
-    fi
 }
 
 # close_session: after the account cleanup, end the boot cycle.

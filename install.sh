@@ -319,15 +319,17 @@ while [[ $# -gt 0 ]]; do
                     /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-power-manager.xml 2>/dev/null || true
             fi
             # --- One-session-per-boot lockdown (section 11) -----------------
-            # Volatile markers vanish on reboot; remove them now as well.
-            rm -f /run/hm-session-used /run/nologin 2>/dev/null || true
+            # Volatile marker vanishes on reboot; remove it now as well.
+            rm -f /run/hm-session-used 2>/dev/null || true
             rm -f /etc/systemd/logind.conf.d/60-oidc-no-vts.conf 2>/dev/null || true
             rmdir --ignore-fail-on-non-empty /etc/systemd/logind.conf.d 2>/dev/null || true
-            # pam_nologin lines WE inserted (marked with our comment; a
-            # pre-existing pam_nologin of the distro is left untouched).
+            # pam_nologin lines we inserted: the file= rule is recognised by
+            # our marker path. A plain pam_nologin of the distro is left untouched.
             for _pamn in /etc/pam.d/sddm /etc/pam.d/sddm-autologin /etc/pam.d/login /etc/pam.d/sshd; do
                 [[ -f "$_pamn" ]] || continue
-                sed -i '/# oidc-login one-session-per-boot/d' "$_pamn" 2>/dev/null || true
+                sed -i -e '/# oidc-login one-session-per-boot/d' \
+                       -e '\#pam_nologin\.so[[:space:]].*file=/run/hm-session-used#d' \
+                    "$_pamn" 2>/dev/null || true
             done
             # KDE kiosk: drop only our four values, keep other keys/groups.
             if [[ -f /etc/xdg/kdeglobals ]]; then
@@ -1453,46 +1455,81 @@ _oidc_truthy() {
 _oidc_one_session="$(_oidc_cfg OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT)"
 _oidc_no_vts="$(_oidc_cfg OIDC_LOCKDOWN_NO_VTS)"
 
-# 11a. pam_nologin must be active in the SDDM/login/SSH stacks, otherwise
-# /run/nologin (written by the open_session hook) would not block anything.
+# 11a. One-session-per-boot: the PAM gate must be active in the
+# SDDM/console/SSH stacks, otherwise the marker written by the open_session
+# hook would not block anything. The gate is pam_nologin with 'file=' pointing
+# at our marker.
 # NEVER in sddm-greeter: the greeter's own session must stay possible.
+_OIDC_NOLOGIN_FILE="/run/hm-session-used"
+# Does the installed pam_nologin.so understand 'file='?
+_oidc_pam_nologin_has_file() {
+    local _m
+    # Debian/Ubuntu: /usr/lib/<triplet>/security, Fedora/RHEL: /usr/lib64/security
+    for _m in /lib/security/pam_nologin.so \
+              /lib64/security/pam_nologin.so \
+              /lib/*/security/pam_nologin.so \
+              /usr/lib/security/pam_nologin.so \
+              /usr/lib64/security/pam_nologin.so \
+              /usr/lib/*/security/pam_nologin.so; do
+        [[ -f "$_m" ]] || continue
+        grep -aq 'file=' "$_m" && return 0
+    done
+    return 1
+}
 _oidc_pam_ensure_nologin() {
     local _f="$1" _tmp
     [[ -f "$_f" ]] || return 0
-    grep -Eq '^[[:space:]]*[A-Za-z_-]+[[:space:]].*pam_nologin\.so' "$_f" && return 0
+    # Already scoped to our marker -> nothing to do. A plain distro
+    # 'pam_nologin.so' line (Debian ships one in sddm/sddm-autologin/login)
+    # does NOT count: it only reads the global /run/nologin.
+    grep -Eq "pam_nologin\.so[[:space:]].*file=${_OIDC_NOLOGIN_FILE}([[:space:]]|$)" "$_f" && return 0
     _tmp="$(mktemp)"
-    awk '
+    awk -v line="auth		requisite	pam_nologin.so file=${_OIDC_NOLOGIN_FILE}" '
         BEGIN { done = 0 }
+        # Lines inserted by an earlier run (plain, global variant, with the
+        # old comment marker): replace them.
+        /oidc-login one-session-per-boot/ { next }
         !done && ($1 == "auth" || $1 == "@include") {
-            print "auth\t\trequisite\tpam_nologin.so\t# oidc-login one-session-per-boot"
+            print line
             done = 1
         }
         { print }
+        # No auth/@include line at all: append (auth stack only, order is safe).
+        END { if (!done) print line }
     ' "$_f" > "$_tmp"
     cat "$_tmp" > "$_f"
     rm -f "$_tmp"
 }
 if _oidc_truthy "$_oidc_one_session"; then
-    echo "==> One-session-per-boot: arming pam_nologin ..."
+    echo "==> One-session-per-boot: arming the pam_nologin gate ..."
+    if ! _oidc_pam_nologin_has_file; then
+        die "pam_nologin.so without 'file=' support (needs Linux-PAM >= 1.4). Update PAM or set OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT=false (or OIDC_SESSION_SUDO=false) in $CONFIG_FILE."
+    fi
     for _pam in /etc/pam.d/sddm /etc/pam.d/sddm-autologin /etc/pam.d/login /etc/pam.d/sshd; do
         _oidc_pam_ensure_nologin "$_pam"
     done
     # The lock is armed per login by oidc-session-cleanup and ONLY for accounts
     # that really have sudo (OIDC_SESSION_SUDO=true). Without admin rights the
-    # markers must not exist: a leftover from an older script version or from an
+    # marker must not exist: a leftover from an older script version or from an
     # earlier configuration would lock the greeter for good, although a log off
     # is supposed to return to a usable greeter (OIDC_LOGOFF_ACTION=none).
     case "$(printf '%s' "$(_oidc_cfg OIDC_SESSION_SUDO)" | tr '[:upper:]' '[:lower:]')" in
         0|false|no|off|disabled|none|-)
-            if [[ -e /run/hm-session-used || -e /run/nologin ]]; then
-                rm -f /run/hm-session-used /run/nologin 2>/dev/null || true
-                echo "    sudo disabled for the session account: stale /run markers removed"
+            if [[ -e /run/hm-session-used ]]; then
+                rm -f /run/hm-session-used 2>/dev/null || true
+                echo "    sudo disabled for the session account: stale /run marker removed"
                 echo "    (the greeter stays usable after a log off)."
             fi
             ;;
     esac
 else
     echo "==> One-session-per-boot lock disabled (OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT=false)."
+    # A marker left from an earlier configuration would keep the greeter locked
+    # and 'create' refusing until the next restart: drop it now.
+    if [[ -e /run/hm-session-used ]]; then
+        rm -f /run/hm-session-used 2>/dev/null || true
+        echo "    stale /run marker removed (the greeter stays usable)."
+    fi
 fi
 
 # 11b. No additional virtual consoles (no second text login via Ctrl+Alt+F2..).
@@ -1517,8 +1554,8 @@ fi
 #      /usr/local/sbin/oidc-session-lockdown (called from
 #      oidc-session-account create). It writes only into that account's home,
 #      so normal local users keep their normal Log Out menu on KDE/GNOME/XFCE.
-unset _oidc_one_session _oidc_no_vts _pam 2>/dev/null || true
-unset -f _oidc_cfg _oidc_truthy _oidc_pam_ensure_nologin 2>/dev/null || true
+unset _oidc_one_session _oidc_no_vts _pam _OIDC_NOLOGIN_FILE 2>/dev/null || true
+unset -f _oidc_cfg _oidc_truthy _oidc_pam_ensure_nologin _oidc_pam_nologin_has_file 2>/dev/null || true
 
 
 
@@ -1557,6 +1594,16 @@ if grep -Eq '^[[:space:]]*OIDC_LOCKDOWN_ONE_SESSION_PER_BOOT[[:space:]]*=[[:spac
             echo "    NOTE: OIDC_SESSION_SUDO=${_sudo:-unset} - the session account has NO admin"
             echo "    rights, so the /run markers are NOT armed: after a log off the greeter stays"
             echo "    usable and the same user can sign in again (no restart required)."
+            ;;
+        *)
+            # Admin rights + no logoff action: the lock ends only with a restart.
+            case "${_act:-}" in
+                none|"")
+                    echo "    NOTE: OIDC_LOGOFF_ACTION=${_act:-none} - with admin rights a log off"
+                    echo "    returns to the LOCKED greeter (the boot counts as used): set"
+                    echo "    OIDC_LOGOFF_ACTION=reboot to end the boot cycle on log off."
+                    ;;
+            esac
             ;;
     esac
     unset _act _sudo
